@@ -4727,3 +4727,66 @@ fn mm_processor_kwargs_reach_frontend_engine_and_render() {
     };
     assert_eq!(args.into_config().mm_processor_kwargs, expected);
 }
+
+#[test]
+fn direct_redhare_cluster_and_fallback() {
+    assert_eq!(
+        super::redhare_kv_cluster_from_args(&serde_json::json!({
+            "kv_transfer_config": {
+                "kv_connector": "RedhareConnector",
+                "kv_connector_extra_config": {"cluster": " production "}
+            }
+        })),
+        "production"
+    );
+    assert_eq!(
+        super::redhare_kv_cluster_from_args(&serde_json::json!({
+            "kv_transfer_config": {
+                "kv_connector": "RedhareConnector",
+                "kv_connector_extra_config": {"cluster": " "}
+            }
+        })),
+        "default"
+    );
+}
+
+#[test]
+fn multi_connector_uses_redhare_child_not_other_cluster() {
+    assert_eq!(
+        super::redhare_kv_cluster_from_args(&serde_json::json!({
+            "kv_transfer_config": {
+                "kv_connector": "MultiConnector",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {
+                            "kv_connector": "NixlConnector",
+                            "kv_connector_extra_config": {"cluster": "wrong"}
+                        },
+                        {
+                            "kv_connector": "RedhareConnector",
+                            "kv_connector_extra_config": {"cluster": "redhare-prod"}
+                        }
+                    ]
+                }
+            }
+        })),
+        "redhare-prod"
+    );
+}
+
+#[test]
+fn multi_connector_without_redhare_cluster_uses_default() {
+    assert_eq!(
+        super::redhare_kv_cluster_from_args(&serde_json::json!({
+            "kv_transfer_config": {
+                "kv_connector": "MultiConnector",
+                "kv_connector_extra_config": {
+                    "connectors": [
+                        {"kv_connector": "RedhareConnector", "kv_connector_extra_config": {}}
+                    ]
+                }
+            }
+        })),
+        "default"
+    );
+}

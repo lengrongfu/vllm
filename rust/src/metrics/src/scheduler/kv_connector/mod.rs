@@ -19,6 +19,7 @@ mod mooncake;
 mod mooncake_store;
 mod nixl;
 mod offloading;
+mod redhare;
 mod simple_cpu_offload;
 mod umbp;
 
@@ -30,6 +31,8 @@ use nixl::NixlMetrics;
 pub use nixl::NixlStats;
 use offloading::OffloadingMetrics;
 pub use offloading::{OffloadingSample, OffloadingStats};
+use redhare::RedhareMetrics;
+pub use redhare::{RedhareStats, set_redhare_kv_cluster};
 use simple_cpu_offload::SimpleCpuOffloadMetrics;
 pub use simple_cpu_offload::{SimpleCpuOffloadData, SimpleCpuOffloadStats};
 use umbp::UmbpMetrics;
@@ -55,6 +58,8 @@ pub struct MultiConnectorStats {
     pub simple_cpu_offload: Option<SimpleCpuOffloadStats>,
     #[serde(rename = "OffloadingConnector")]
     pub offloading: Option<OffloadingStats>,
+    #[serde(rename = "RedhareConnector")]
+    pub redhare: Option<RedhareStats>,
     /// Child connector payloads without a Rust telemetry implementation.
     #[serde(flatten)]
     pub other: BTreeMap<String, OpaqueValue>,
@@ -79,6 +84,7 @@ pub enum KvConnectorStats {
     SimpleCpuOffload(SimpleCpuOffloadStats),
     /// After `SimpleCpuOffload`, whose payloads share its envelope.
     Offloading(OffloadingStats),
+    Redhare(Box<RedhareStats>),
     Multi(Box<MultiConnectorStats>),
     Other(BTreeMap<String, OpaqueValue>),
 }
@@ -93,6 +99,7 @@ pub(super) struct KvConnectorMetrics {
     umbp: UmbpMetrics,
     simple_cpu_offload: SimpleCpuOffloadMetrics,
     offloading: OffloadingMetrics,
+    redhare: RedhareMetrics,
 }
 
 /// One engine's KV connector recording. The families stay unresolved, so a
@@ -117,6 +124,7 @@ impl KvConnectorMetrics {
             umbp: UmbpMetrics::register(registry),
             simple_cpu_offload: SimpleCpuOffloadMetrics::register(registry),
             offloading: OffloadingMetrics::register(registry),
+            redhare: RedhareMetrics::register(registry),
         }
     }
 
@@ -135,6 +143,7 @@ impl KvConnectorMetrics {
                 self.simple_cpu_offload.record(labels, stats)
             }
             KvConnectorStats::Offloading(stats) => self.offloading.record(labels, stats),
+            KvConnectorStats::Redhare(stats) => self.redhare.record(labels, stats),
             KvConnectorStats::Multi(stats) => self.record_multi(labels, stats),
             KvConnectorStats::Other(_) => {}
         }
@@ -159,6 +168,9 @@ impl KvConnectorMetrics {
         if let Some(offloading) = &stats.offloading {
             self.offloading.record(labels, offloading);
         }
+        if let Some(redhare) = &stats.redhare {
+            self.redhare.record(labels, redhare);
+        }
     }
 }
 
@@ -174,6 +186,62 @@ mod tests {
         MultiConnectorStats, NixlStats,
     };
     use crate::Metrics;
+
+    /// A flat Redhare payload is not swallowed by `Multi`, and microseconds
+    /// become seconds on the same metric names the Python frontend registers.
+    #[test]
+    fn redhare_stats_are_recorded_into_redhare_metrics() {
+        let metrics = Metrics::new();
+        let handles = metrics.scheduler.resolve_handles("model", 0);
+        let payload = serde_json::json!({
+            "put_total": 2,
+            "get_hit_local": 1,
+            "put_path_remote": 4,
+            "get_bytes_local": 50,
+            "local_admission_bypass_shared_fs": 3,
+            "local_objects_current": 7,
+            "put_latency_us": [1000, 3000],
+            "get_latency_us_remote": [2000],
+            "future_counter": 9,
+            "_n_steps": 1,
+        });
+        let decode = |payload: serde_json::Value| -> KvConnectorStats {
+            rmp_serde::from_slice(&rmp_serde::to_vec_named(&payload).unwrap()).unwrap()
+        };
+        let kv_connector_stats = decode(payload.clone());
+        assert!(matches!(kv_connector_stats, KvConnectorStats::Redhare(_)));
+        handles.kv_connector.record(&kv_connector_stats);
+
+        let multi = decode(serde_json::json!({"RedhareConnector": payload}));
+        assert!(matches!(&multi, KvConnectorStats::Multi(stats) if stats.redhare.is_some()));
+        metrics.scheduler.resolve_handles("multi", 1).kv_connector.record(&multi);
+
+        let rendered = metrics.render().unwrap();
+        assert!(rendered.contains(
+            "redhare_put_total{model_name=\"multi\",engine=\"1\",kv_cluster=\"default\"} 2"
+        ));
+        let series = rendered
+            .lines()
+            .filter(|line| {
+                line.starts_with("redhare_")
+                    && line.contains("engine=\"0\"")
+                    && !line.contains("_bucket{")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        expect![[r#"
+            redhare_put_path_total{model_name="model",engine="0",kv_cluster="default",path="remote"} 4
+            redhare_get_bytes_total{model_name="model",engine="0",kv_cluster="default",path="local"} 50
+            redhare_local_admission_bypass_total{model_name="model",engine="0",kv_cluster="default",path="shared_fs"} 3
+            redhare_get_latency_seconds_sum{model_name="model",engine="0",kv_cluster="default",outcome="remote"} 0.002
+            redhare_get_latency_seconds_count{model_name="model",engine="0",kv_cluster="default",outcome="remote"} 1
+            redhare_put_total{model_name="model",engine="0",kv_cluster="default"} 2
+            redhare_get_hit_local_total{model_name="model",engine="0",kv_cluster="default"} 1
+            redhare_put_latency_seconds_sum{model_name="model",engine="0",kv_cluster="default"} 0.004
+            redhare_put_latency_seconds_count{model_name="model",engine="0",kv_cluster="default"} 2
+            redhare_local_objects_current{model_name="model",engine="0",kv_cluster="default"} 7"#]]
+        .assert_eq(&series);
+    }
 
     #[test]
     fn mooncake_stats_keep_unknown_operations_and_statuses() {

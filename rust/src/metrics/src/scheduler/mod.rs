@@ -34,8 +34,8 @@ pub use engine_state::{
 pub use kv_cache_residency::{
     KvCacheEvictionEvent, KvCacheResidencyHandles, KvCacheResidencyMetrics,
 };
-pub use kv_connector::KvConnectorHandles;
 use kv_connector::KvConnectorMetrics;
+pub use kv_connector::{KvConnectorHandles, RedhareStats, set_redhare_kv_cluster};
 pub use kv_connector::{
     KvConnectorStats, MooncakeRecord, MooncakeStats, MooncakeTransferStats, MultiConnectorStats,
     NixlStats, OffloadingSample, OffloadingStats, SimpleCpuOffloadData, SimpleCpuOffloadStats,

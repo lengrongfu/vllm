@@ -19,6 +19,7 @@ pub use client::{
 };
 pub use error::{Error, Result};
 pub use transport::{ENGINE_CORE_DEAD_SENTINEL, EngineId};
+pub use vllm_metrics::set_redhare_kv_cluster;
 
 #[cfg(test)]
 mod tests;
