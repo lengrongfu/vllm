@@ -160,7 +160,7 @@ class Learnable2DInterpPosEmbDivided_fixed(nn.Module):
     def forward(
         self, x: torch.Tensor, grid_thws: torch.Tensor | list[list[int]]
     ) -> torch.Tensor:
-        return x + self.get_pos_embeds(grid_thws)
+        return x + self.get_pos_embeds(grid_thws).to(dtype=x.dtype)
 
 
 class MoonVision3dPatchEmbed(nn.Module):
@@ -840,6 +840,7 @@ def vision_tower_forward(
     grid_thw: torch.Tensor,
     mm_projector: Any,
     use_data_parallel: bool,
+    spatial_rows_only: bool = False,
 ) -> list[torch.Tensor]:
     """DP-sharded vision tower forward with mrope.
 
@@ -853,6 +854,7 @@ def vision_tower_forward(
             pixel_values=pixel_values,
             grid_thw_list=grid_thw_list,
             rope_type="rope_2d",
+            spatial_rows_only=spatial_rows_only,
         )
     else:
         grid_thw_list = grid_thw.tolist()

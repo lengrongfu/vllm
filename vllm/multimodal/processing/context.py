@@ -777,7 +777,7 @@ class BaseProcessingInfo:
                         continue
                 self.validate_num_input_items(
                     modality,
-                    len(items),
+                    items.get_limit_count(),
                     is_embedding=isinstance(
                         items, (EmbeddingItems, DictEmbeddingItems)
                     ),

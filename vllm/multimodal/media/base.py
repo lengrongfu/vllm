@@ -62,6 +62,22 @@ class MediaDecodedBudget:
             finally:
                 self._condition.notify_all()
 
+    def reserve_exact(self, decoded_bytes: int) -> int:
+        """Reserve ``decoded_bytes`` or raise before the caller allocates."""
+        limit = envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES
+        if limit <= 0 or decoded_bytes <= 0:
+            return 0
+        with self._condition:
+            if self.used + self._reserved + decoded_bytes > limit:
+                raise ValueError(
+                    "Video decode would exceed "
+                    f"VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES={limit} "
+                    f"({decoded_bytes} byte frame buffer; "
+                    f"used={self.used}, reserved={self._reserved})."
+                )
+            self._reserved += decoded_bytes
+            return decoded_bytes
+
     def charge(self, decoded_bytes: int) -> None:
         limit = envs.VLLM_MAX_MEDIA_REQUEST_DECODE_BYTES
         if limit <= 0 or decoded_bytes <= 0:

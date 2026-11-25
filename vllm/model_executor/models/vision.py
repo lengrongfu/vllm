@@ -395,6 +395,7 @@ def run_dp_sharded_mrope_vision_model(
     grid_thw_list: list[list[int]],
     *,
     rope_type: Literal["rope_3d", "rope_2d"],
+    spatial_rows_only: bool = False,
 ) -> tuple[torch.Tensor, ...]:
     """Run a vision model with data parallelism (DP) sharding.
     The function will shard the input image tensor on the
@@ -409,6 +410,12 @@ def run_dp_sharded_mrope_vision_model(
                    Different rope types have different dimension to do ViT.
                    "rope_3d" for 3D rope (e.g., Qwen2.5-VL)
                    "rope_2d" for 2D rope (e.g., Kimi-VL)
+        spatial_rows_only: Count output rows from the merged spatial grid
+                   only. Kimi-K3's tower pools the temporal window into the
+                   channel dim, so a video chunk's rows do not include ``t``.
+                   Other ``rope_2d`` callers keep ``patches // spatial_merge``,
+                   which still includes ``t``. With ``t == 1`` the two counts
+                   match.
 
     Returns:
         torch.Tensor: Output image embeddings
@@ -468,24 +475,30 @@ def run_dp_sharded_mrope_vision_model(
         )
     # embed_dim_reduction_factor = 2 * 2
     if rope_type == "rope_2d":
-        embed_dim_reduction_factor = (
-            vision_model.merge_kernel_size[0] * vision_model.merge_kernel_size[1]
+        merge_h, merge_w = (
+            vision_model.merge_kernel_size[0],
+            vision_model.merge_kernel_size[1],
         )
+        embed_dim_reduction_factor = merge_h * merge_w
+        if spatial_rows_only:
+            # Caller pools t into channels (Kimi-K3 tpool_patch_merger).
+            # patches // spatial_merge would inflate each video item by t
+            # and splice uninitialized all-gather padding into the embeddings.
+            patches_per_output_image = [
+                (grid[1] // merge_h) * (grid[2] // merge_w) for grid in grid_thw_list
+            ]
+        else:
+            patches_per_output_image = [
+                patches // embed_dim_reduction_factor for patches in patches_per_image
+            ]
     else:
         embed_dim_reduction_factor = (
             vision_model.spatial_merge_size * vision_model.spatial_merge_size
         )
+        patches_per_output_image = [
+            patches // embed_dim_reduction_factor for patches in patches_per_image
+        ]
 
-    # rope_2d towers pool frames in the patch merger, so t adds no output rows.
-    if rope_type == "rope_2d":
-        patches_per_output_image = [
-            math.prod(grid_thw[-2:]) // embed_dim_reduction_factor
-            for grid_thw in grid_thw_list
-        ]
-    else:
-        patches_per_output_image = [
-            patch_size // embed_dim_reduction_factor for patch_size in patches_per_image
-        ]
     output_len_per_rank = [
         sum(
             patches_per_output_image[i]

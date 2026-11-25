@@ -817,6 +817,15 @@ Full example: [examples/generate/multimodal/openai_chat_completion_client_for_mu
 
 ### Video Inputs
 
+Kimi-K3 accepts `video_url` content parts in the Python OpenAI-compatible chat
+endpoint. Enable video with `--limit-mm-per-prompt '{"video": 1}'`. The limit
+counts source videos, even when one video is split into several timestamped
+encoder inputs. A request can include images and video together.
+
+By default, Kimi-K3 uses the checkpoint's sampling settings when available.
+Use `--media-io-kwargs '{"video": {"num_frames": 16}}'` to cap sampled frames.
+Video chunks use eager vision encoding when encoder CUDA graphs are enabled.
+
 Instead of `image_url`, you can pass a video file via `video_url`. Here is a simple example using [LLaVA-OneVision](https://huggingface.co/llava-hf/llava-onevision-qwen2-0.5b-ov-hf).
 
 First, launch the OpenAI-compatible server:

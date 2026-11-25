@@ -438,6 +438,7 @@ class KimiK25ForConditionalGeneration(
             media_input["grid_thws"],
             mm_projector=self.mm_projector,
             use_data_parallel=self.use_data_parallel,
+            spatial_rows_only=True,
         )
         return media_features
 

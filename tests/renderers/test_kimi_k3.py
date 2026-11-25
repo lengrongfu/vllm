@@ -41,6 +41,7 @@ class StubTokenizer:
 @dataclass(slots=True)
 class MockHFConfig:
     model_type: str = "kimi_k3"
+    image_placeholder: str = "<|kimi_image_placeholder|>"
 
 
 @dataclass(slots=True)
@@ -476,3 +477,31 @@ async def test_render_messages_async_returns_token_prompt():
 
     assert prompt == {"prompt_token_ids": [4, 5]}
     assert conversation[0]["role"] == "user"
+
+
+def test_kimi_k3_video_prompts_use_structural_media_slots():
+    tokenizer = StubTokenizer([1, 2])
+    renderer = _make_renderer(tokenizer)
+    video_prompt = (
+        "00:00:00.000<|media_begin|>video<|media_content|><|media_pad|><|media_end|>"
+    )
+    text_part = {"type": "text", "text": "Describe both."}
+    conversation = [
+        {
+            "role": "user",
+            "content": [{"type": "video"}, text_part, {"type": "image"}],
+        }
+    ]
+
+    renderer._apply_chat_template(conversation, ChatParams(), [video_prompt])
+
+    assert tokenizer.conversations[0][0]["content"] == [
+        {"type": "image"},
+        text_part,
+        {"type": "image"},
+    ]
+    assert tokenizer.calls[0]["image_prompts"] == [
+        video_prompt,
+        renderer.model_config.hf_config.image_placeholder,
+    ]
+    assert conversation[0]["content"][0] == {"type": "video"}

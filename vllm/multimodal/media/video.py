@@ -134,24 +134,42 @@ class VideoMediaIO(MediaIO[MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]]
         self, data: bytes
     ) -> MediaWithBytes[tuple[DecodedFrames, dict[str, Any]]]:
         budget = getattr(self.image_io, "decoded_budget", None)
-        # Decoders charge the sampled frames before decoding them, so an
-        # oversized sample is rejected before its frames are allocated.
-        frames_charge = None if budget is None else SampledFramesCharge(budget.charge)
-        with charging_sampled_frames(frames_charge):
-            video = self.video_loader.load_bytes(
-                data, num_frames=self.num_frames, **self.kwargs
-            )
-        frames = video[0] if isinstance(video, tuple) else video
-        shape = getattr(frames, "shape", None)
-        if frames_charge is not None and shape is not None and len(shape) >= 3:
-            decoded_bytes = (
-                frames.numel() * frames.element_size()
-                if isinstance(frames, torch.Tensor)
-                else frames.nbytes
-            )
-            # Charge what the decoder did not charge up front, e.g. a custom
-            # loader or frames a loader duplicated after decoding.
-            frames_charge(max(0, decoded_bytes - frames_charge.charged_bytes))
+        # All built-in decoders reserve before allocating sampled frames.
+        # A failed decode releases only its own reservation.
+        frames_charge = (
+            None if budget is None else SampledFramesCharge(budget.reserve_exact)
+        )
+        try:
+            with charging_sampled_frames(frames_charge):
+                video = self.video_loader.load_bytes(
+                    data, num_frames=self.num_frames, **self.kwargs
+                )
+            if frames_charge is None:
+                return MediaWithBytes(video, data)
+
+            frames = video[0] if isinstance(video, tuple) else video
+            shape = getattr(frames, "shape", None)
+            decoded_bytes = frames_charge.charged_bytes
+            if shape is not None and len(shape) >= 3:
+                if isinstance(frames, torch.Tensor):
+                    frame_bytes = frames.numel() * frames.element_size()
+                else:
+                    # A partial decode may retain the full NumPy allocation.
+                    backing = frames
+                    while isinstance(backing, np.ndarray) and isinstance(
+                        backing.base, np.ndarray
+                    ):
+                        backing = backing.base
+                    frame_bytes = backing.nbytes
+                decoded_bytes = max(decoded_bytes, frame_bytes)
+            reserved = frames_charge.charged_bytes
+            extra = budget.reserve_exact(decoded_bytes - reserved)
+        except BaseException:
+            if frames_charge is not None:
+                budget.settle(frames_charge.charged_bytes, 0)
+            raise
+
+        budget.settle(reserved + extra, decoded_bytes)
         return MediaWithBytes(video, data)
 
     def load_base64(

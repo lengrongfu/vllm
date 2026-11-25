@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import asyncio
+from collections.abc import Mapping
 from typing import Any, cast
 
 from transformers import PreTrainedTokenizerBase
@@ -31,15 +33,73 @@ from .params import ChatParams, TokenizeParams
 # Keep the original image mode (including the alpha channel) for K3 instead of
 # flattening images onto a background color. Server-level (--media-io-kwargs)
 # and request-level media_io_kwargs still take precedence over this default.
-_K3_MEDIA_IO_DEFAULTS: dict[str, dict[str, Any]] = {"image": {"image_mode": None}}
+#
+# Video sampling defaults (fps / num_frames) are derived from
+# ``media_proc_cfg.sample_fps`` so bare requests match the official
+# "sample N frames per second" contract instead of VideoMediaIO's
+# global ``num_frames=32``.
+_K3_IMAGE_MEDIA_IO_DEFAULTS: dict[str, Any] = {"image_mode": None}
 _K3_THINKING_EFFORTS = ("low", "high", "max")
 _K31_THINKING_EFFORTS = ("low", "medium", "high", "max")
 
 
+def _get_k3_media_proc_cfg(model_config: Any) -> dict[str, Any] | None:
+    """Read ``media_proc_cfg`` from the HF image-processor config if present."""
+    hf_ipc = getattr(model_config, "hf_image_processor_config", None)
+    if not isinstance(hf_ipc, dict):
+        return None
+    media_proc_cfg = hf_ipc.get("media_proc_cfg")
+    return media_proc_cfg if isinstance(media_proc_cfg, dict) else None
+
+
+def _k3_media_io_defaults(
+    media_proc_cfg: Mapping[str, Any] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Build K3 media_io defaults, including official sample_fps when known."""
+    defaults: dict[str, dict[str, Any]] = {
+        "image": dict(_K3_IMAGE_MEDIA_IO_DEFAULTS),
+    }
+    if not media_proc_cfg:
+        return defaults
+
+    sample_fps = media_proc_cfg.get("sample_fps")
+    if sample_fps is None:
+        return defaults
+
+    video: dict[str, Any] = {"fps": float(sample_fps)}
+    max_frames = media_proc_cfg.get("max_num_frames_each_video")
+    # ``-1`` = no absolute frame cap (fps-driven), matching a null
+    # ``max_num_frames_each_video`` in the official processor config.
+    video["num_frames"] = -1 if max_frames is None else int(max_frames)
+    defaults["video"] = video
+    return defaults
+
+
 def _merge_k3_media_io_kwargs(
     media_io_kwargs: dict[str, dict[str, Any]] | None,
+    media_proc_cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
-    return merge_media_io_kwargs(_K3_MEDIA_IO_DEFAULTS, media_io_kwargs)
+    """Merge K3 defaults under engine/request media_io_kwargs.
+
+    When the override sets ``fps`` but omits ``num_frames``,
+    ``VideoMediaIO.merge_kwargs`` drops ``num_frames`` and the constructor
+    falls back to ``32``. Re-apply the K3 default (``-1`` / max) so
+    fps-only overrides stay fps-driven.
+    """
+    defaults = _k3_media_io_defaults(media_proc_cfg)
+    merged = merge_media_io_kwargs(defaults, media_io_kwargs)
+    if not merged:
+        return merged
+
+    default_video = defaults.get("video")
+    video = merged.get("video")
+    if default_video is None or video is None:
+        return merged
+
+    overrides = (media_io_kwargs or {}).get("video") or {}
+    if "num_frames" not in overrides and "num_frames" in default_video:
+        video["num_frames"] = default_video["num_frames"]
+    return merged
 
 
 def _dump_k3_template_value(value: Any) -> Any:
@@ -203,7 +263,9 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
     their special-token ids while user- and tool-supplied text stays ordinary.
     """
 
-    _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS
+    _server_owned_chat_template_kwargs = HF_SERVER_OWNED_CHAT_TEMPLATE_KWARGS | {
+        "image_prompts"
+    }
 
     def __init__(self, config: VllmConfig, tokenizer: HfTokenizer | None) -> None:
         super().__init__(config, tokenizer)
@@ -217,10 +279,78 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             self._apply_chat_template, executor=self._executor
         )
 
+    def _split_videos(self, mm_data, mm_uuids):
+        if not mm_data or not mm_data.get("video"):
+            return mm_data, mm_uuids, None
+
+        videos = mm_data["video"]
+        processor = self.get_mm_processor()
+        raw_uuids = (mm_uuids or {}).get("video") or [None] * len(videos)
+        split_chunks = []
+        split_uuids = []
+        video_prompts = []
+        for video_idx, (video, uuid) in enumerate(zip(videos, raw_uuids, strict=True)):
+            if video is None:
+                raise VLLMValidationError(
+                    "Kimi-K3 video requires frames to reconstruct the chunk prompts.",
+                    parameter="video",
+                )
+            chunks = processor.split_video_chunks(video)
+            video_prompts.append("".join(chunk["prompt"] for chunk in chunks))
+            for i, chunk in enumerate(chunks):
+                split_chunks.append({**chunk, "video_idx": video_idx})
+                split_uuids.append(f"{uuid}-{i}" if uuid is not None else None)
+
+        return (
+            {**mm_data, "video": split_chunks},
+            {**(mm_uuids or {}), "video": split_uuids},
+            video_prompts,
+        )
+
+    def _prepare_video_template(
+        self,
+        conversation: list[dict[str, Any]],
+        video_prompts: list[str],
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        # The native encoder emits image_prompts as structural media segments.
+        # Reuse those slots for server-generated video blocks and preserve the
+        # ordinary-text handling of user and tool content.
+        next_video = iter(video_prompts)
+        media_prompts: list[str] = []
+        messages = []
+        for message in conversation:
+            content = message.get("content")
+            if isinstance(content, list):
+                parts = []
+                for part in content:
+                    if part["type"] == "video":
+                        prompt = next(next_video, None)
+                        if prompt is None:
+                            raise VLLMValidationError(
+                                "Kimi-K3 video content is missing decoded frames.",
+                                parameter="video",
+                            )
+                        media_prompts.append(prompt)
+                        part = {"type": "image"}
+                    elif part["type"] == "image":
+                        media_prompts.append(
+                            self.model_config.hf_config.image_placeholder
+                        )
+                    parts.append(part)
+                message = {**message, "content": parts}
+            messages.append(message)
+        if next(next_video, None) is not None:
+            raise VLLMValidationError(
+                "Kimi-K3 video requires a corresponding chat content part.",
+                parameter="video",
+            )
+        return messages, media_prompts
+
     def _apply_chat_template(
         self,
         conversation: list[dict[str, Any]],
         params: ChatParams,
+        video_prompts: list[str] | None = None,
     ) -> list[int]:
         tokenizer = self.get_tokenizer()
         tokenizer_cls: type[PreTrainedTokenizerBase] = type(tokenizer)
@@ -248,6 +378,10 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
             kwargs["tool_choice"] = _dump_k3_template_value(params.tool_choice)
         if params.response_format is not None:
             kwargs["response_format"] = _dump_k3_template_value(params.response_format)
+        if video_prompts is not None:
+            conversation, kwargs["image_prompts"] = self._prepare_video_template(
+                conversation, video_prompts
+            )
         kwargs["tokenize"] = True
         return tokenizer.apply_chat_template(conversation, **kwargs)
 
@@ -273,18 +407,22 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        media_proc_cfg = _get_k3_media_proc_cfg(self.model_config)
         conversation, mm_data, mm_uuids = parse_chat_messages(
             messages,
             self.model_config,
             content_format="openai",
-            media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
+            media_io_kwargs=_merge_k3_media_io_kwargs(
+                params.media_io_kwargs, media_proc_cfg
+            ),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
         _keep_k3_content_parts(messages, conversation)
         rendered_conversation = _normalize_k3_tool_messages(conversation)
+        mm_data, mm_uuids, video_prompts = self._split_videos(mm_data, mm_uuids)
         prompt = parse_dec_only_prompt(
-            self._apply_chat_template(rendered_conversation, params)
+            self._apply_chat_template(rendered_conversation, params, video_prompts)
         )
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
@@ -298,17 +436,28 @@ class KimiK3Renderer(BaseHfRenderer[HfTokenizer]):
         messages: list[ChatCompletionMessageParam],
         params: ChatParams,
     ) -> tuple[list[ConversationMessage], DictPrompt]:
+        media_proc_cfg = _get_k3_media_proc_cfg(self.model_config)
         conversation, mm_data, mm_uuids = await parse_chat_messages_async(
             messages,
             self.model_config,
             content_format="openai",
-            media_io_kwargs=_merge_k3_media_io_kwargs(params.media_io_kwargs),
+            media_io_kwargs=_merge_k3_media_io_kwargs(
+                params.media_io_kwargs, media_proc_cfg
+            ),
             mm_processor_kwargs=params.mm_processor_kwargs,
         )
 
         _keep_k3_content_parts(messages, conversation)
         rendered_conversation = _normalize_k3_tool_messages(conversation)
-        token_ids = await self._apply_chat_template_async(rendered_conversation, params)
+        video_prompts = None
+        if mm_data and mm_data.get("video"):
+            loop = asyncio.get_running_loop()
+            mm_data, mm_uuids, video_prompts = await loop.run_in_executor(
+                self._mm_executor, self._split_videos, mm_data, mm_uuids
+            )
+        token_ids = await self._apply_chat_template_async(
+            rendered_conversation, params, video_prompts
+        )
         prompt = parse_dec_only_prompt(token_ids)
         if mm_data is not None:
             prompt["multi_modal_data"] = mm_data
