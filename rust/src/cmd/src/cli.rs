@@ -1472,6 +1472,47 @@ fn parse_json<T: DeserializeOwned>(value: &str) -> Result<T, String> {
     from_json_str(value).map_err(|e| format!("invalid JSON object: {e}"))
 }
 
+/// Resolve Redhare's cluster from its own connector configuration.
+///
+/// A standalone Redhare connector keeps `cluster` in the top-level extra
+/// config, while MultiConnector nests it in the Redhare child's extra config.
+/// Match Python's default for missing or blank clusters.
+fn redhare_kv_cluster_from_args(value: &serde_json::Value) -> String {
+    fn cluster(extra: &serde_json::Value) -> Option<&str> {
+        extra
+            .get("cluster")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|cluster| !cluster.is_empty())
+    }
+
+    let Some(config) = value.get("kv_transfer_config") else {
+        return "default".to_string();
+    };
+    let Some(extra) = config.get("kv_connector_extra_config") else {
+        return "default".to_string();
+    };
+
+    let configured = if config.get("kv_connector").and_then(serde_json::Value::as_str)
+        == Some("MultiConnector")
+    {
+        extra
+            .get("connectors")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|connectors| {
+                connectors.iter().find(|child| {
+                    child.get("kv_connector").and_then(serde_json::Value::as_str)
+                        == Some("RedhareConnector")
+                })
+            })
+            .and_then(|child| child.get("kv_connector_extra_config"))
+            .and_then(cluster)
+    } else {
+        cluster(extra)
+    };
+    configured.unwrap_or("default").to_string()
+}
+
 fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
     // --args-json is parsed with serde, so clap's env support does not run for
     // the Python-supervised frontend path; Python passes the settings it
@@ -1479,6 +1520,9 @@ fn parse_runtime_args_json(value: &str) -> Result<SharedRuntimeArgs, String> {
     let args: SharedRuntimeArgs =
         from_json_str(value).map_err(|e| format!("invalid JSON arguments: {e}"))?;
     args.unsupported.check()?;
+    let raw: serde_json::Value =
+        from_json_str(value).map_err(|e| format!("invalid JSON arguments: {e}"))?;
+    vllm_engine_core_client::set_redhare_kv_cluster(redhare_kv_cluster_from_args(&raw));
     Ok(args)
 }
 

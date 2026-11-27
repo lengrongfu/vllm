@@ -57,6 +57,38 @@ only the GPU pool.
 
 --8<-- "gen:metrics-hisparse"
 
+## Redhare KV Connector Metrics (Rust Frontend)
+
+With `VLLM_USE_RUST_FRONTEND=1` and the `RedhareConnector` KV connector,
+the `/metrics` endpoint exposes Redhare's `redhare_*` Prometheus metrics.
+These include PUT/GET counters (such as `redhare_put_total` and
+`redhare_get_total`), cache and capacity gauges, per-path byte counters, and
+PUT/GET/transport latency histograms. The Rust frontend records the Redhare
+connector's metrics using the same metric names as the Python frontend.
+
+Every Redhare series includes `model_name`, `engine`, and `kv_cluster`.
+The `kv_cluster` label comes from
+`kv_transfer_config.kv_connector_extra_config.cluster` for a standalone
+Redhare connector, or from the Redhare child connector's
+`kv_connector_extra_config.cluster` when nested in `MultiConnector`.
+A missing or blank cluster defaults to `default`.
+
+For example, a standalone connector can set the cluster as follows:
+
+```json
+{
+  "kv_connector": "RedhareConnector",
+  "kv_role": "kv_both",
+  "kv_connector_extra_config": {
+    "cluster": "production"
+  }
+}
+```
+
+The example illustrates the metric label configuration; actual serving also
+requires the Redhare connector's storage and transport settings. See the
+connector's deployment configuration for those settings.
+
 ## Simple CPU Offload Connector Metrics
 
 These metrics are exposed when the `SimpleCPUOffloadConnector` KV connector
