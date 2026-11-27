@@ -590,3 +590,38 @@ fn k31_accepts_medium_reasoning_effort() {
     };
     assert!(tokenizer.decode(&token_ids, false).unwrap().contains("thinking_effort=medium"));
 }
+
+#[test]
+fn mixed_video_image_markers_preserve_media_order_and_protect_user_text() {
+    const BEGIN_ID: u32 = 261;
+    let tokenizer = Arc::new(test_tokenizer().with_special_token("<|media_begin|>", BEGIN_ID));
+    let mut request = crate::request::ChatRequest::for_test();
+    request.messages = vec![ChatMessage::user(vec![
+        ChatContentPart::text(crate::multimodal::KIMI_K3_VIDEO_MARKER.to_owned()),
+        ChatContentPart::VideoUrl {
+            video_url: "https://example.com/video.mp4".to_owned(),
+            uuid: None,
+        },
+        image_part("image"),
+        ChatContentPart::VideoUrl {
+            video_url: "https://example.com/video2.mp4".to_owned(),
+            uuid: None,
+        },
+    ])];
+    let renderer = KimiK3ChatRenderer::new(tokenizer, Default::default(), KimiK3Variant::K3);
+    let rendered = renderer.render(&request).unwrap();
+    let Prompt::TokenIds(token_ids) = rendered.prompt else {
+        panic!("Kimi-K3 renderer should return token IDs");
+    };
+    let media_ids: Vec<_> =
+        token_ids.into_iter().filter(|&id| id == BEGIN_ID || id == MEDIA_ID).collect();
+    assert_eq!(
+        media_ids,
+        [BEGIN_ID, MEDIA_ID, MEDIA_ID, BEGIN_ID, MEDIA_ID]
+    );
+    let media_order = rendered.media_order.unwrap();
+    assert_eq!(
+        media_order.iter().map(|source| source.content_part_index).collect::<Vec<_>>(),
+        [1, 2, 3]
+    );
+}

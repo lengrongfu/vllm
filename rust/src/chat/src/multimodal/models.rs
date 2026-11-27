@@ -44,6 +44,9 @@ const MODEL_TYPE_ALIASES: &[(&str, &str)] = &[
 /// Keyed by the checkpoint's `model_type` rather than the resolved spec, which
 /// may also match a model by its path.
 const DEFAULT_ITEM_LIMITS: &[(&str, MmModality, usize)] = &[
+    // Match Kimi-K3 Python's opt-in video support.
+    ("kimi_k3", MmModality::Video, 0),
+    ("kimi_k31", MmModality::Video, 0),
     // Python's `Qwen3VLProcessingInfo` and the subclasses served by the
     // `qwen3_vl` spec.
     ("qwen3_vl", MmModality::Video, 32),

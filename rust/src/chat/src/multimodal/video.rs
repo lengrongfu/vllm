@@ -52,6 +52,16 @@ impl MultimodalModelInfo {
             .video
             .as_ref()
             .ok_or_else(|| self.unsupported_modality(MmModality::Video))?;
+        if support.placeholder.token == super::KIMI_K3_VIDEO_MARKER {
+            return super::kimi_k3_video::prepare(
+                &self.context,
+                support,
+                clips,
+                uuids,
+                model_dtype,
+            )
+            .await;
+        }
         let mut replacements = Vec::with_capacity(clips.len());
         let mut items = Vec::with_capacity(clips.len());
 
@@ -168,7 +178,7 @@ impl MultimodalModelInfo {
 /// flat fields by concatenating along the declared dim, matching vLLM's
 /// `flat_from_sizes` treatment of video patches), and batched metadata
 /// tensors drop their singleton batch axis.
-fn build_video_item(
+pub(super) fn build_video_item(
     support: &VisionModalitySupport,
     preprocessed: PreprocessedEncoderInputs,
     hash: String,

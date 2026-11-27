@@ -69,6 +69,17 @@ impl<'a> K3TokenWriter<'a> {
         Ok(())
     }
 
+    fn video(&mut self, message_index: usize, content_part_index: usize) -> Result<()> {
+        // Use two trusted special tokens as a distinct internal marker. The
+        // ordinary text path cannot manufacture this marker.
+        self.control(crate::multimodal::KIMI_K3_VIDEO_MARKER)?;
+        self.media_order.push(MediaPartSource {
+            message_index,
+            content_part_index,
+        });
+        Ok(())
+    }
+
     pub(super) fn finish(self) -> (Vec<u32>, Vec<MediaPartSource>) {
         (self.token_ids, self.media_order)
     }
@@ -485,7 +496,7 @@ fn write_content(
                         out.image(message_index, content_part_index)?;
                     }
                     ChatContentPart::VideoUrl { .. } => {
-                        return Err(Error::UnsupportedMultimodalContent("video_url"));
+                        out.video(message_index, content_part_index)?;
                     }
                     ChatContentPart::InputAudio { .. } => {
                         return Err(Error::UnsupportedMultimodalContent("input_audio"));

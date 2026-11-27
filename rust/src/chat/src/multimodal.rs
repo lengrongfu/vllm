@@ -44,11 +44,14 @@ mod expand;
 mod image;
 mod input;
 mod item;
+mod kimi_k3_video;
 mod models;
 mod preprocessed;
 mod tensor;
 mod timing;
 mod video;
+
+pub(crate) const KIMI_K3_VIDEO_MARKER: &str = "<|media_begin|><|media_pad|>";
 
 use self::expand::expand_prompt_token_ids;
 pub use self::input::MultimodalInput;
@@ -550,17 +553,30 @@ impl MultimodalModelInfo {
         audio_preprocessor_config: PreProcessorConfig,
         limit_mm_per_prompt: MmLimitPerPrompt,
     ) -> Result<Option<Self>> {
-        let (image, video) = Self::resolve_vision_lanes(
+        let kimi_video_enabled = model_spec.name() == "kimi_k3"
+            && limit_mm_per_prompt
+                .get(&MmModality::Video)
+                .and_then(MmLimitSpec::count)
+                .unwrap_or(0)
+                > 0;
+        let (image, mut video) = Self::resolve_vision_lanes(
             &context,
             model_spec,
             preprocessor_config,
-            video_preprocessor_config,
+            video_preprocessor_config.clone(),
         )?;
+        if kimi_video_enabled {
+            video = Some(kimi_k3_video::resolve_lane(
+                &context,
+                model_spec,
+                video_preprocessor_config,
+            )?);
+        }
         let audio = Self::resolve_audio_lane(&context, model_spec, &audio_preprocessor_config)?;
 
         // The engine accepts the modalities the spec declares for this
         // checkpoint (read from its config), except those limited to 0.
-        let mut served = false;
+        let mut served = kimi_video_enabled;
         let mut unserved_modalities = Vec::new();
         for modality in model_spec.modality_limits(&context.metadata())?.into_keys() {
             let (resolved, modality) = match modality {
@@ -1042,6 +1058,11 @@ impl MultimodalModelInfo {
         mut features: MmFeatures,
         prompt_len: usize,
     ) -> Result<MmFeatures> {
+        if self.is_kimi_k3_video() && features.iter().any(|f| f.modality == MmModality::Video) {
+            return Err(Error::UnsupportedMultimodalContent(
+                "preprocessed Kimi-K3 video features (source-video count is unavailable)",
+            ));
+        }
         preprocessed::validate_features(&mut features, prompt_len)?;
         for feature in &features {
             let supported = match feature.modality {
@@ -1072,6 +1093,11 @@ impl MultimodalModelInfo {
         model_dtype: ModelDtype,
         max_model_len: Option<usize>,
     ) -> Result<()> {
+        if self.is_kimi_k3_video() && features.iter().any(|f| f.modality == MmModality::Video) {
+            return Err(Error::UnsupportedMultimodalContent(
+                "preprocessed Kimi-K3 video features (source-video count is unavailable)",
+            ));
+        }
         let start = features
             .iter()
             .map(|feature| feature.mm_position.offset + feature.mm_position.length)
@@ -1156,9 +1182,21 @@ impl MultimodalModelInfo {
         let media_parts_len = media_parts.len();
         self.validate_mm_limits(&media_parts)?;
         let vision_context = self.vision_preprocessing_context(prompt_token_ids, max_model_len);
-        let fetched = self.fetch_media(media_parts).await?;
-
+        // K3 uses a clip-to-many-chunks contract and a model-owned decoder
+        // configuration. Do not route its video through the generic tracker,
+        // whose FPS validation is MiniMax-specific.
+        let (kimi_videos, remaining): (Vec<_>, Vec<_>) = if self.is_kimi_k3_video() {
+            media_parts
+                .into_iter()
+                .partition(|part| media_part_limit_modality(part) == Some(MmModality::Video))
+        } else {
+            (Vec::new(), media_parts)
+        };
         let mut prepared = Vec::new();
+        if !kimi_videos.is_empty() {
+            prepared.push(kimi_k3_video::fetch_and_prepare(self, kimi_videos, model_dtype).await?);
+        }
+        let fetched = self.fetch_media(remaining).await?;
         if !fetched.images.is_empty() {
             prepared.push(
                 self.prepare_images(
@@ -1178,9 +1216,36 @@ impl MultimodalModelInfo {
             prepared.push(self.prepare_audios(fetched.audios, fetched.audio_uuids).await?);
         }
 
+        Self::assemble_features(prepared, prompt_token_ids, media_parts_len)
+    }
+
+    fn assemble_features(
+        prepared: Vec<PreparedMedia>,
+        prompt_token_ids: &mut Vec<u32>,
+        media_parts_len: usize,
+    ) -> Result<MmFeatures> {
+        let source_count: usize = prepared
+            .iter()
+            .map(|media| {
+                if media.modality == Modality::Video
+                    && media.placeholder.token == KIMI_K3_VIDEO_MARKER
+                {
+                    media.replacements.len()
+                } else {
+                    media.items.len()
+                }
+            })
+            .sum();
+        if source_count != media_parts_len {
+            bail_multimodal!(
+                "number of source media items {} does not match number of media parts {}",
+                source_count,
+                media_parts_len
+            );
+        }
         let mut ranges = expand_prompt_token_ids(prompt_token_ids, &prepared)?;
 
-        let mut features = Vec::with_capacity(media_parts_len);
+        let mut features = Vec::with_capacity(prepared.iter().map(|media| media.items.len()).sum());
         for media in prepared {
             let media_ranges = ranges.remove(&media.modality).unwrap_or_default();
             if media_ranges.len() != media.items.len() {
@@ -1216,14 +1281,13 @@ impl MultimodalModelInfo {
         // ordered by their placeholder position in the prompt.
         features.sort_by_key(|feature| feature.mm_position.offset);
 
-        if features.len() != media_parts_len {
-            bail_multimodal!(
-                "number of built multimodal features {} does not match number of media parts {}",
-                features.len(),
-                media_parts_len
-            );
-        }
         Ok(features)
+    }
+
+    fn is_kimi_k3_video(&self) -> bool {
+        self.video
+            .as_ref()
+            .is_some_and(|support| support.placeholder.token == KIMI_K3_VIDEO_MARKER)
     }
 
     /// The resolved video spec's sampling policy for the media tracker: how
@@ -3165,5 +3229,210 @@ mod tests {
                 "{key}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn kimi_k3_video_chunks_match_release_engine_fields() {
+        use ::image::{DynamicImage, Rgb, RgbImage};
+        use llm_multimodal::VideoSource;
+        use vllm_engine_core_client::protocol::multimodal::{MmField, MmKwargValue};
+
+        const BEGIN: u32 = 163602;
+        const CONTENT: u32 = 163603;
+        const END: u32 = 163604;
+        const PAD: u32 = 163605;
+        let tokenizer = TestTokenizer::new()
+            .with_special_token("<|media_begin|>", BEGIN)
+            .with_special_token("<|media_content|>", CONTENT)
+            .with_special_token("<|media_end|>", END)
+            .with_special_token("<|media_pad|>", PAD);
+        let config = serde_json::json!({
+            "model_type": "kimi_k3",
+            "media_placeholder_token_id": PAD
+        });
+        let disabled = test_info("kimi_k3", config.clone(), tokenizer.clone());
+        assert!(disabled.video.is_none());
+        assert_eq!(disabled.item_limits[&MmModality::Video], 0);
+        let info = test_info_with_limits(
+            "kimi_k3",
+            config,
+            tokenizer,
+            HashMap::from([(MmModality::Video, MmLimitSpec::Count(1))]),
+        );
+        info.validate_modality_limits([MmModality::Video]).unwrap();
+        assert!(info.validate_modality_limits([MmModality::Video, MmModality::Video]).is_err());
+
+        let frames =
+            vec![DynamicImage::ImageRgb8(RgbImage::from_pixel(56, 56, Rgb([120, 30, 200]))); 5];
+        let clip = Arc::new(VideoClip::new_with_sample_fps(
+            frames,
+            bytes::Bytes::from_static(b"video"),
+            VideoSource::InlineBytes,
+            "clip".to_string(),
+            8.0,
+        ));
+        let prepared = info
+            .prepare_videos(
+                vec![clip],
+                vec![Some("source".to_owned())],
+                ModelDtype::Float32,
+            )
+            .await
+            .unwrap();
+        assert_eq!(prepared.replacements.len(), 1);
+        assert_eq!(prepared.items.len(), 2);
+        assert_ne!(prepared.items[0].uuid, prepared.items[1].uuid);
+        assert_ne!(prepared.items[0].hash, prepared.items[1].hash);
+
+        let mut prompt = vec![11, BEGIN, PAD, 12];
+        let ranges = expand_prompt_token_ids(&mut prompt, std::slice::from_ref(&prepared)).unwrap();
+        let ranges = &ranges[&Modality::Video];
+        assert_eq!(ranges.len(), 2);
+        assert_eq!(prompt[0], 11);
+        assert_eq!(prompt.last(), Some(&12));
+        assert_eq!(prompt.iter().filter(|&&id| id == BEGIN).count(), 2);
+        assert_eq!(prompt.iter().filter(|&&id| id == END).count(), 2);
+        assert_eq!(prompt.iter().filter(|&&id| id == CONTENT).count(), 2);
+
+        for ((item, range), frames) in prepared.items.iter().zip(ranges).zip([4usize, 1]) {
+            assert_eq!(range.length, 4);
+            assert_eq!(
+                &prompt[range.offset..range.offset + range.length],
+                &[PAD; 4]
+            );
+            let pixels = &item.data["video_pixel_values"];
+            assert!(matches!(&pixels.field, MmField::Flat(field) if !field.keep_on_cpu));
+            let Some(MmKwargValue::Tensor(pixel_values)) = pixels.data.as_ref() else {
+                panic!("video_pixel_values should be a tensor");
+            };
+            assert_eq!(pixel_values.shape, [frames * 16, 3, 14, 14]);
+            let grid = &item.data["video_grid_thws"];
+            assert!(matches!(&grid.field, MmField::Batched(field) if field.keep_on_cpu));
+            let Some(MmKwargValue::Tensor(grid_tensor)) = grid.data.as_ref() else {
+                panic!("video_grid_thws should be a tensor");
+            };
+            assert_eq!(grid_tensor.shape, [3]);
+            assert_eq!(
+                grid_tensor.data.as_raw_view().unwrap().as_ref(),
+                [frames as i64, 4, 4].into_iter().flat_map(i64::to_ne_bytes).collect::<Vec<_>>()
+            );
+        }
+        let decoded = info.context.tokenizer().decode(&prompt, false).unwrap();
+        assert!(decoded.contains("00:00:00.000<|media_begin|>video<|media_content|>"));
+        assert!(decoded.contains("00:00:00.500<|media_begin|>video<|media_content|>"));
+
+        // Regression: the final engine-feature assembly must accept two
+        // chunks for one source video, not enforce the old 1:1 invariant.
+        let mut prompt = vec![11, BEGIN, PAD, 12];
+        let features =
+            MultimodalModelInfo::assemble_features(vec![prepared], &mut prompt, 1).unwrap();
+        assert_eq!(features.len(), 2);
+        assert_eq!(features[0].modality, MmModality::Video);
+        assert!(features[0].mm_position.offset < features[1].mm_position.offset);
+        assert!(info.prepare_preprocessed(features, prompt.len()).is_err());
+
+        // A one-image input is still one feature, even with K3 video enabled.
+        let mut image_prompt = vec![11, PAD, 12];
+        let images = info
+            .prepare_multimodal(
+                vec![png_640x480()],
+                &mut image_prompt,
+                ModelDtype::Float32,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].modality, MmModality::Image);
+    }
+
+    // Generate a small deterministic clip at test time; no checked-in binary
+    // or base64 asset, network dependency, or model weights are required.
+    #[tokio::test]
+    async fn kimi_k3_video_decodes_and_assembles_multiple_chunks() {
+        if llm_multimodal::missing_video_decoder().is_some() {
+            eprintln!("skipping Kimi-K3 video decode test: video decoder unavailable");
+            return;
+        }
+        const BEGIN: u32 = 163602;
+        const CONTENT: u32 = 163603;
+        const END: u32 = 163604;
+        const PAD: u32 = 163605;
+        let tokenizer = TestTokenizer::new()
+            .with_special_token("<|media_begin|>", BEGIN)
+            .with_special_token("<|media_content|>", CONTENT)
+            .with_special_token("<|media_end|>", END)
+            .with_special_token("<|media_pad|>", PAD);
+        let info = test_info_with_limits(
+            "kimi_k3",
+            serde_json::json!({"model_type": "kimi_k3", "media_placeholder_token_id": PAD}),
+            tokenizer,
+            HashMap::from([(MmModality::Video, MmLimitSpec::Count(2))]),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("five-frames.mp4");
+        let generated = std::process::Command::new("ffmpeg")
+            .args([
+                "-nostdin",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=56x56:r=8",
+                "-frames:v",
+                "5",
+                "-c:v",
+                "mpeg4",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&path)
+            .output();
+        let generated = match generated {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipping Kimi-K3 video decode test: ffmpeg unavailable");
+                return;
+            }
+            result => result.unwrap(),
+        };
+        assert!(
+            generated.status.success(),
+            "{}",
+            String::from_utf8_lossy(&generated.stderr)
+        );
+        let data = std::fs::read(path).unwrap();
+        let clip = |uuid: &str| MediaContentPart::VideoData {
+            data: data.clone(),
+            mime_type: Some("video/mp4".to_owned()),
+            uuid: Some(uuid.to_owned()),
+        };
+        let mut prompt = vec![11, BEGIN, PAD, 12, PAD, 13, BEGIN, PAD, 14];
+        let features = info
+            .prepare_multimodal(
+                vec![clip("first"), png_640x480(), clip("second")],
+                &mut prompt,
+                ModelDtype::Float32,
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            features.iter().map(|f| f.modality).collect::<Vec<_>>(),
+            [
+                MmModality::Video,
+                MmModality::Video,
+                MmModality::Image,
+                MmModality::Video,
+                MmModality::Video,
+            ]
+        );
+        for feature in features.iter().filter(|f| f.modality == MmModality::Video) {
+            assert_eq!(feature.mm_position.length, 4);
+        }
+        assert!(features.windows(2).all(|f| f[0].mm_position.offset < f[1].mm_position.offset));
+        assert_ne!(features[0].identifier, features[1].identifier);
+        assert_ne!(features[0].identifier, features[3].identifier);
+        assert!(info.validate_mm_limits(&[clip("a"), clip("b"), clip("c")]).is_err());
     }
 }

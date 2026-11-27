@@ -11,7 +11,7 @@ use vllm_engine_core_client::protocol::tensor::WireTensor;
 
 use super::PreparedMedia;
 use super::timing::MM_STAGE_TARGET;
-use crate::error::{Error, Result, bail_multimodal};
+use crate::error::{Error, Result, bail_multimodal, multimodal};
 
 /// One modality's queue of pending placeholder replacements for prompt
 /// expansion.
@@ -95,6 +95,44 @@ pub(super) fn expand_prompt_token_ids(
                 "placeholder token `{}` expanded to no tokens",
                 lane.placeholder_token
             );
+        }
+
+        // K3's Python engine consumes one feature per temporal chunk, not
+        // per source clip. Only this explicitly selected lane splits the
+        // replacement into separate contiguous pad ranges.
+        if lane.modality == Modality::Video && lane.placeholder_token == super::KIMI_K3_VIDEO_MARKER
+        {
+            let spans = replacement
+                .feature_ranges
+                .as_ref()
+                .ok_or_else(|| multimodal!("missing Kimi-K3 video chunk spans"))?;
+            if spans.is_empty() {
+                bail_multimodal!("Kimi-K3 video has no chunks");
+            }
+            let mut previous_end = 0;
+            for span in spans {
+                let end = span
+                    .offset
+                    .checked_add(span.length)
+                    .ok_or_else(|| multimodal!("Kimi-K3 video chunk span overflow"))?;
+                if span.length == 0
+                    || span.offset < previous_end
+                    || end > replacement.tokens.len()
+                    || !replacement.tokens[span.offset..end]
+                        .iter()
+                        .all(|&token| token as u32 == lane.embed_token_id)
+                {
+                    bail_multimodal!("invalid Kimi-K3 video chunk span");
+                }
+                ranges.entry(lane.modality).or_default().push(PlaceholderRange {
+                    offset: expanded.len() + span.offset,
+                    length: span.length,
+                    is_embed: None,
+                });
+                previous_end = end;
+            }
+            expanded.extend(replacement.tokens.iter().map(|&token| token as u32));
+            continue;
         }
 
         let replacement_len = replacement.tokens.len();
