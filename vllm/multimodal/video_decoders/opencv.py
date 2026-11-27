@@ -44,8 +44,6 @@ def decode_opencv(
     frame_idx = loader_cls.compute_frames_index_to_sample(
         source=source, target=target, **sampling_kwargs
     )
-    # OpenCV reads each distinct index once.
-    charge_sampled_frames(len(set(frame_idx)), width, height)
     frames, valid = loader_cls.read_frames(
         cap,
         frame_idx,
@@ -192,7 +190,9 @@ class OpenCVVideoBackendMixin:
             next_target_map[frame_indices[k]] = frame_indices[k + 1]
         next_target_map[frame_indices[-1]] = total_frames
 
-        frames_list: list[npt.NDArray] = []
+        num_expected_frames = len(frame_idx_set)
+        charge_sampled_frames(num_expected_frames, width, height)
+        frames = np.empty((num_expected_frames, height, width, 3), dtype=np.uint8)
         valid_frame_indices: list[int] = []
         failed_frames_idx: list[int] = []
         recovered_map: dict[int, int] = {}
@@ -222,8 +222,7 @@ class OpenCVVideoBackendMixin:
                 ret, frame = cap.retrieve()
 
                 if ret and frame is not None and frame.size > 0:
-                    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-                    frames_list.append(rgb_frame)
+                    frames[i] = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                     valid_frame_indices.append(idx)
                     i += 1
 
@@ -250,13 +249,7 @@ class OpenCVVideoBackendMixin:
                 failed_idx,
             )
 
-        # Stack frames
-        if frames_list:
-            frames = np.stack(frames_list)
-        else:
-            frames = np.empty((0, height, width, 3), dtype=np.uint8)
-
-        return frames, valid_frame_indices, recovered_map
+        return frames[:i], valid_frame_indices, recovered_map
 
     @classmethod
     def _read_frames_no_recovery(
@@ -268,6 +261,7 @@ class OpenCVVideoBackendMixin:
         num_expected_frames = len(frame_indices)
         width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        charge_sampled_frames(num_expected_frames, width, height)
         frames = np.empty((num_expected_frames, height, width, 3), dtype=np.uint8)
 
         i = 0

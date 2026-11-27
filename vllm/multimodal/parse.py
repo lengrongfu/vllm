@@ -86,6 +86,14 @@ class ModalityDataItems(ABC, Generic[_T, _I]):
         """Get the number of data items."""
         raise NotImplementedError
 
+    def get_limit_count(self) -> int:
+        """Count used by ``--limit-mm-per-prompt``.
+
+        Defaults to the item count. A modality that expands one user item
+        into several processor items can report the original user count.
+        """
+        return self.get_count()
+
     @abstractmethod
     def get(self, index: int) -> _I:
         """Get a data item by its index."""
