@@ -82,6 +82,9 @@ impl TokenizeCompletionRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenizeChatRequest {
     pub model: Option<String>,
+    /// Use the Kimi KVV renderer to match chat requests with the same option.
+    #[serde(default)]
+    pub kimi_kvv_compat: bool,
     pub messages: Vec<ChatMessage>,
     #[serde(default = "default_true")]
     pub add_generation_prompt: bool,
@@ -135,6 +138,7 @@ impl TokenizeChatRequest {
             messages,
             sampling_params: SamplingParams::default(),
             chat_options: ChatOptions {
+                kimi_kvv_compat: self.kimi_kvv_compat,
                 generation_prompt_mode,
                 chat_template: self.chat_template,
                 reasoning_effort: None,
@@ -299,6 +303,7 @@ mod tests {
     fn into_chat_request_rejects_conflicting_generation_flags() {
         let req = TokenizeChatRequest {
             model: None,
+            kimi_kvv_compat: false,
             messages: vec![ChatMessage::User {
                 content: MessageContent::Text("hi".to_string()),
                 name: None,

@@ -211,16 +211,36 @@ impl IncrementalDecoder for TokenOnlyDecoder {
 
 /// Convert the output token stream from the `vllm_llm` layer into incrementally
 /// decoded text.
+pub fn decoded_text_event_stream<S: Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin>(
+    request_id: String,
+    tokenizer: DynTokenizer,
+    raw_stream: S,
+    decode_options: TextDecodeOptions,
+    intermediate: bool,
+) -> impl Stream<Item = crate::Result<DecodedTextEvent>> + use<S> {
+    decoded_text_event_stream_with_scope(
+        request_id,
+        tokenizer,
+        raw_stream,
+        decode_options,
+        intermediate,
+        None,
+    )
+}
+
+/// Decode incrementally, restricting stop matching to the supplied content scope.
 #[try_stream]
-pub async fn decoded_text_event_stream(
+pub async fn decoded_text_event_stream_with_scope(
     request_id: String,
     tokenizer: DynTokenizer,
     mut raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
     mut decode_options: TextDecodeOptions,
     intermediate: bool,
+    mut content_scope: Option<Box<dyn vllm_tokenizer::DecodedTextScope>>,
     mut y: TryYielder<DecodedTextEvent, Error>,
 ) -> crate::Result<()> {
     let mut decoder: Option<Box<dyn IncrementalDecoder>> = None;
+    let mut scope_checked_end = 0;
     let mut prompt_token_count = 0_usize;
     let mut prompt_cache_usage = PromptCacheUsage::default();
     let mut sampled_token_ids = Vec::new();
@@ -289,12 +309,32 @@ pub async fn decoded_text_event_stream(
         let mut decoded = DecodedText::default();
         let mut truncate_output_to = None;
         let mut truncate_tokens_to = None;
-        for (tok_idx, &token_id) in decodable_token_ids.iter().enumerate() {
-            let new_bytes = decoder.push_token(token_id)?;
-            if output_token_count + tok_idx + 1 > decode_options.min_tokens as usize
-                && let Some(stops) = decode_options.stop_strings.as_mut()
-                && let Some((idx, off)) = matches_stop_string(stops, decoder.output(), new_bytes)
-            {
+        if let Some(stops) = decode_options.stop_strings.as_mut().filter(|stops| !stops.is_empty())
+        {
+            for (tok_idx, &token_id) in decodable_token_ids.iter().enumerate() {
+                let mut new_bytes = decoder.push_token(token_id)?;
+                let range = if let Some(scope) = content_scope.as_mut() {
+                    let Some(range) = scope.advance(token_id, decoder.output(), new_bytes) else {
+                        continue;
+                    };
+                    new_bytes = range.end.saturating_sub(scope_checked_end.max(range.start));
+                    scope_checked_end = range.end;
+                    Some(range)
+                } else {
+                    None
+                };
+                if output_token_count + tok_idx + 1 <= decode_options.min_tokens as usize {
+                    continue;
+                }
+                let output = decoder.output();
+                let (text, start) = match range {
+                    Some(range) => (&output[range.clone()], range.start),
+                    None => (output, 0),
+                };
+                let Some((idx, offset)) = matches_stop_string(stops, text, new_bytes) else {
+                    continue;
+                };
+                let off = start + offset;
                 let stop_str = stops.swap_remove(idx);
                 truncate_output_to = match decode_options.include_stop_str_in_output {
                     true => Some(off + stop_str.len()),
@@ -303,8 +343,11 @@ pub async fn decoded_text_event_stream(
                 finish_reason = Some(FinishReason::Stop(Some(StopReason::Text(stop_str))));
                 truncate_tokens_to = Some(tok_idx + 1);
                 stop_str_matched = true;
-
                 break;
+            }
+        } else {
+            for &token_id in decodable_token_ids {
+                decoder.push_token(token_id)?;
             }
         }
 

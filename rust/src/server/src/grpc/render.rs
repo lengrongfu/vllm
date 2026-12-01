@@ -303,6 +303,7 @@ fn to_chat_request(chat: pb::ChatRequest) -> Result<ChatRequest, Status> {
             ..Default::default()
         },
         chat_options: ChatOptions {
+            kimi_kvv_compat: false,
             generation_prompt_mode,
             chat_template: chat.chat_template,
             reasoning_effort: chat.reasoning_effort.as_deref().map(Into::into),

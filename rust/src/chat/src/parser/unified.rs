@@ -40,6 +40,7 @@ pub mod names {
 type UnifiedParserCreator = fn(
     &[ChatTool],
     DynTokenizer,
+    bool,
     &std::result::Result<Arc<ResponseTemplate>, HfTemplateError>,
 ) -> std::result::Result<Box<dyn UnifiedParser>, BoxedError>;
 
@@ -63,18 +64,22 @@ impl UnifiedParserFactory {
         factory.register_parser::<HyV3UnifiedParser>(names::HY_V3);
         factory.register_parser::<HyV4UnifiedParser>(names::HY_V4);
         factory.register_parser::<InklingUnifiedParser>(names::INKLING);
-        factory.register_parser::<KimiK3UnifiedParser>(names::KIMI_K3);
+        factory.register_creator(names::KIMI_K3, |tools, tokenizer, kvv_compat, _| {
+            Ok(Box::new(
+                KimiK3UnifiedParser::new(tools, tokenizer)?.with_kvv_compat(kvv_compat),
+            ))
+        });
         factory.register_parser::<MuseUnifiedParser>(names::MUSE);
         factory.register_alias(names::MUSE_SPARK, names::MUSE);
         // Opt-in only: no model patterns map to it.
-        factory.register_creator(names::HF, |tools, tokenizer, response_template| {
+        factory.register_creator(names::HF, |tools, tokenizer, _, response_template| {
             Ok(Box::new(HfUnifiedParser::new(
                 response_template.clone()?,
                 tools,
                 tokenizer,
             )))
         });
-        factory.register_creator(names::BEAM, |tools, tokenizer, response_template| {
+        factory.register_creator(names::BEAM, |tools, tokenizer, _, response_template| {
             Ok(Box::new(BeamUnifiedParser::new(
                 response_template.clone()?,
                 tools,
@@ -100,7 +105,9 @@ impl UnifiedParserFactory {
     where
         T: UnifiedParser + 'static,
     {
-        self.register_creator(name, |tools, tokenizer, _| Ok(T::create(tools, tokenizer)?))
+        self.register_creator(name, |tools, tokenizer, _, _| {
+            Ok(T::create(tools, tokenizer)?)
+        })
     }
 
     /// Construct a parser from an exact name, given the model's
@@ -110,6 +117,7 @@ impl UnifiedParserFactory {
         name: &str,
         tools: &[ChatTool],
         tokenizer: DynTokenizer,
+        kvv_compat: bool,
         response_template: &std::result::Result<Arc<ResponseTemplate>, HfTemplateError>,
     ) -> crate::Result<Box<dyn UnifiedParser>> {
         let creator = self.creator(name).ok_or_else(|| crate::Error::ParserUnavailableByName {
@@ -118,7 +126,7 @@ impl UnifiedParserFactory {
             available_names: self.list(),
         })?;
 
-        creator(tools, tokenizer, response_template).map_err(|error| {
+        creator(tools, tokenizer, kvv_compat, response_template).map_err(|error| {
             crate::Error::ParserInitialization {
                 kind: "unified",
                 name: name.to_string(),
@@ -165,6 +173,7 @@ mod tests {
                 names::GEMMA4,
                 &[],
                 Arc::new(tokenizer()),
+                false,
                 &Err(HfTemplateError::Missing),
             )
             .unwrap();
@@ -184,6 +193,7 @@ mod tests {
                 names::INKLING,
                 &[],
                 Arc::new(inkling_tokenizer()),
+                false,
                 &Err(HfTemplateError::Missing),
             )
             .unwrap();
@@ -208,6 +218,7 @@ mod tests {
                 names::KIMI_K3,
                 &[],
                 Arc::new(tokenizer),
+                false,
                 &Err(HfTemplateError::Missing),
             )
             .unwrap();
@@ -243,6 +254,7 @@ mod tests {
                     name,
                     &[],
                     Arc::new(tokenizer.clone()),
+                    false,
                     &Err(HfTemplateError::Missing),
                 )
                 .unwrap();
@@ -282,6 +294,7 @@ mod tests {
                 names::HY_V4,
                 &[],
                 Arc::new(tokenizer),
+                false,
                 &Err(HfTemplateError::Missing),
             )
             .unwrap();

@@ -243,6 +243,7 @@ pub(crate) fn prepare_responses_request(
             ..SamplingParams::default()
         },
         chat_options: ChatOptions {
+            kimi_kvv_compat: false,
             generation_prompt_mode,
             chat_template: None,
             reasoning_effort: reasoning_effort.map(|effort| effort.as_str().into()),

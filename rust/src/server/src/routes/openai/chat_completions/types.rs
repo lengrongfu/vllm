@@ -110,6 +110,10 @@ pub struct ChatCompletionRequest {
     /// A unique identifier representing your end-user
     pub user: Option<String>,
 
+    /// Enable the Kimi K3/K3.1 KVV fixes for this request. Defaults to false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kimi_kvv_compat: bool,
+
     // -------- vLLM Sampling Parameters --------
     /// Whether to apply the engine's configured watermark to this request.
     /// `None` requests it like `true`.
@@ -286,6 +290,7 @@ impl Default for ChatCompletionRequest {
     fn default() -> Self {
         Self {
             messages: Vec::new(),
+            kimi_kvv_compat: false,
             model: None,
             frequency_penalty: None,
             logit_bias: None,

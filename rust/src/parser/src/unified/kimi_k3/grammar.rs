@@ -22,6 +22,7 @@
 //! follows `think` alone.
 
 mod arguments;
+mod string;
 
 use xgrammar_structural_tag::NormalizedToolChoice;
 use xgrammar_structural_tag::format::Format;
@@ -42,31 +43,37 @@ use crate::output_grammar::{
 pub(super) fn build_output_grammar(
     mode: &KimiK3Mode,
     ctx: &OutputGrammarContext<'_>,
+    kvv_compat: bool,
 ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
     let normalized = normalize_tool_choice(ctx)?;
     if normalized.is_none() && ctx.answer.is_none() {
         return Ok(None);
     }
-    let calls = normalized.map(
-        |NormalizedToolChoice {
-             function_tools,
-             choice,
-             ..
-         }| {
-            let single_call = choice == BuilderToolChoice::Forced || !ctx.parallel_tool_calls;
-            let tools = Format::tag(
-                TOOLS_OPEN,
-                Format::tags_with_separator(
-                    function_tools.iter().map(call_tag).collect(),
-                    "",
-                    true,
-                    single_call,
-                ),
-                TOOLS_CLOSE,
-            );
-            (choice, tools)
-        },
-    );
+    let calls = normalized
+        .map(
+            |NormalizedToolChoice {
+                 function_tools,
+                 choice,
+                 ..
+             }| {
+                let single_call = choice == BuilderToolChoice::Forced || !ctx.parallel_tool_calls;
+                let tools = Format::tag(
+                    TOOLS_OPEN,
+                    Format::tags_with_separator(
+                        function_tools
+                            .iter()
+                            .map(|tool| call_tag(tool, kvv_compat))
+                            .collect::<output_grammar::Result<Vec<_>>>()?,
+                        "",
+                        true,
+                        single_call,
+                    ),
+                    TOOLS_CLOSE,
+                );
+                Ok::<_, output_grammar::OutputGrammarError>((choice, tools))
+            },
+        )
+        .transpose()?;
     let answer = ctx.answer;
 
     let mut elements = match mode {
@@ -217,6 +224,7 @@ mod tests {
                 parallel_tool_calls,
                 answer: None,
             },
+            false,
         )
         .unwrap()
         .unwrap();
@@ -238,6 +246,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: Some(&answer),
             },
+            false,
         )
         .unwrap()
         .unwrap();
@@ -429,6 +438,7 @@ mod tests {
                 parallel_tool_calls: true,
                 answer: None,
             },
+            false,
         )
         .unwrap();
         assert_eq!(grammar, None);

@@ -111,7 +111,13 @@ impl ResolvedParsers {
                 reasoning_name.map(|name| unified_factory.canonical_name(name));
             let unified = if tool_canonical == reasoning_canonical {
                 unified_factory
-                    .create(unified_name, &[], tokenizer.clone(), response_template)
+                    .create(
+                        unified_name,
+                        &[],
+                        tokenizer.clone(),
+                        false,
+                        response_template,
+                    )
                     .map(|_| unified_name)
             } else {
                 Err(Error::IncompatibleParserSelections {
@@ -217,6 +223,7 @@ impl ResolvedParsers {
                 name,
                 request.tools(),
                 self.tokenizer.clone(),
+                request.chat_options.kimi_kvv_compat,
                 &self.response_template,
             ),
             Parsers::Split { tool, reasoning } => {

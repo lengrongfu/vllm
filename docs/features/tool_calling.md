@@ -436,6 +436,30 @@ Supported models:
 
 Flags: `--tool-call-parser kimi_k2`
 
+### Kimi K3 Models in the Rust frontend (`kimi_k3`)
+
+The native Rust Kimi K3/K3.1 parser uses XTML typed tool arguments. Select the
+same unified parser for both channels:
+`--tool-call-parser kimi_k3 --reasoning-parser kimi_k3`.
+
+Send `"kimi_kvv_compat": true` in a chat request to enable bounded-string
+constraints along with the other Kimi KVV fixes. The default is `false`.
+See [Rust Kimi K3 rendering](../serving/online_serving/renderer.md#rust-kimi-k3-rendering).
+Without compatibility mode, the original raw string grammar and raw JSON
+alternative remain in use, including their length-constraint limitations.
+
+When enabled, length-constrained raw string parameters enforce `minLength`
+and `maxLength` in Unicode codepoints, including whitespace. Patterns and XTML closing-marker
+exclusions apply together with these bounds. Free-text upper bounds use a
+character budget; patterns that cannot end at every boundary use a finite
+state counter. Bounded-string grammars are cached independently of the engine's
+compiled-grammar cache. Unsupported patterns and grammars exceeding 4096
+states return a request error rather than dropping a constraint.
+
+For a raw string with both a pattern and length bounds, generation uses typed
+XTML arguments: XGrammar 0.2.9's JSON-schema alternative ignores those length
+bounds. Historical raw JSON calls remain parseable.
+
 ### Kolibri 1 Models (`hf`)
 
 Supported models:

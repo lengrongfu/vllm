@@ -99,6 +99,10 @@ impl DefaultChatOutputProcessor {
 }
 
 impl ChatOutputProcessor for DefaultChatOutputProcessor {
+    fn content_scope(&self) -> Option<Box<dyn vllm_tokenizer::DecodedTextScope>> {
+        self.parser.content_scope()
+    }
+
     fn initialize(&mut self, prompt_token_ids: &[u32]) -> Result<()> {
         self.parser.initialize(prompt_token_ids).map_err(|error| {
             Error::OutputParserInitialization {
@@ -207,6 +211,161 @@ mod tests {
                 .with_regular_token("<|channel>", 256)
                 .with_regular_token("<channel|>", 257),
         )
+    }
+
+    /// Stop matching and final chat assembly share the real incremental decoder.
+    #[tokio::test]
+    async fn kimi_stop_scope_follows_compat_mode_across_engine_batches() {
+        use vllm_llm::{FinishReason, GenerateOutput};
+        use vllm_text::output::decoded_text_event_stream_with_scope;
+        use vllm_tokenizer::Tokenizer as _;
+
+        for compat in [false, true] {
+            let tokenizer = Arc::new(
+                TestTokenizer::new()
+                    .with_special_token("<|open|>", 256)
+                    .with_special_token("<|close|>", 257)
+                    .with_special_token("<|sep|>", 258)
+                    .with_special_token("<|end_of_msg|>", 259),
+            );
+            let tools = "<|open|>tools<|sep|><|open|>call tool=\"lookup\" index=\"1\"<|sep|><|open|>argument key=\"value\" type=\"string\"<|sep|>STOP<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>";
+            for (prefill, generated, stop, text, reasoning, stopped) in [
+                (
+                    "think",
+                    "hidden STOP<|close|>think<|sep|><|open|>response<|sep|>answer STOP tail"
+                        .to_owned(),
+                    "STOP",
+                    "answer ",
+                    Some("hidden STOP"),
+                    true,
+                ),
+                (
+                    "think",
+                    "hidden STOP<|open|>response<|sep|>answer STOP tail".to_owned(),
+                    "STOP",
+                    "answer ",
+                    Some("hidden STOP"),
+                    true,
+                ),
+                (
+                    "response",
+                    format!("answer<|close|>response<|sep|>{tools}"),
+                    "STOP",
+                    "answer",
+                    None,
+                    false,
+                ),
+                ("response", "abc".to_owned(), "<|sep|>a", "abc", None, false),
+                (
+                    "think",
+                    "hidden<|close|>think<|sep|><|open|>response<|sep|>answer".to_owned(),
+                    "response",
+                    "answer",
+                    Some("hidden"),
+                    false,
+                ),
+                (
+                    "response",
+                    "你停止后继续".to_owned(),
+                    "停止",
+                    "你",
+                    None,
+                    true,
+                ),
+                (
+                    "response",
+                    "a STOP tail".to_owned(),
+                    "STOP",
+                    "a ",
+                    None,
+                    true,
+                ),
+            ] {
+                let (text, reasoning, stopped) = if !compat && prefill == "think" {
+                    if stop == "STOP" {
+                        ("", Some("hidden "), true)
+                    } else {
+                        ("<|open|>", Some("hidden"), true)
+                    }
+                } else if !compat && generated.contains("tool=") {
+                    (text, reasoning, true)
+                } else {
+                    (text, reasoning, stopped)
+                };
+                let prompt = tokenizer.encode(&format!("<|open|>{prefill}<|sep|>"), false).unwrap();
+                let ids = tokenizer.encode(&generated, false).unwrap();
+                // One batch spans channels (MTP); one-token batches exercise every
+                // marker, header, UTF-8 and stop-string boundary independently.
+                for chunk_size in [1, ids.len()] {
+                    let mut request = ChatRequest::for_test();
+                    request.chat_options.kimi_kvv_compat = compat;
+                    request.tool_context = ResolvedToolContext::new(&request.messages, vec![ChatTool {
+                    name: "lookup".into(), description: None,
+                    parameters: serde_json::json!({"type":"object", "properties":{"value":{"type":"string"}}}),
+                    strict: None, defer_loading: None,
+                }], None, true).unwrap();
+                    request.decode_options.stop_strings = Some(vec![stop.into()]);
+                    request.decode_options.skip_special_tokens = Some(false);
+                    let parsers = ResolvedParsers::new(
+                        "kimi_k3",
+                        tokenizer.clone(),
+                        &ParserSelection::Explicit("kimi_k3".into()),
+                        &ParserSelection::Explicit("kimi_k3".into()),
+                    )
+                    .unwrap();
+                    let mut processor =
+                        DefaultChatOutputProcessor::new(&mut request, &parsers, None).unwrap();
+                    processor.initialize(&prompt).unwrap();
+                    let scope = processor.content_scope();
+                    assert_eq!(scope.is_some(), compat);
+                    let chunks = ids.chunks(chunk_size).collect::<Vec<_>>();
+                    let outputs = chunks
+                        .iter()
+                        .enumerate()
+                        .map(|(i, ids)| {
+                            Ok(GenerateOutput::for_test(
+                                (i == 0).then(|| Arc::from(prompt.clone())),
+                                ids.to_vec(),
+                                (i + 1 == chunks.len()).then_some(FinishReason::Length),
+                            ))
+                        })
+                        .collect::<Vec<_>>();
+                    let decoded = decoded_text_event_stream_with_scope(
+                        "test".into(),
+                        tokenizer.clone(),
+                        stream::iter(outputs),
+                        request.decode_options.clone(),
+                        true,
+                        scope,
+                    );
+                    let events = Box::new(processor)
+                        .process(decoded.map(|r| r.map_err(crate::Error::from)).boxed())
+                        .unwrap()
+                        .collect::<Vec<_>>()
+                        .await
+                        .into_iter()
+                        .collect::<crate::Result<Vec<_>>>()
+                        .unwrap();
+                    let Some(ChatEvent::Done {
+                        message,
+                        finish_reason,
+                        ..
+                    }) = events.last()
+                    else {
+                        panic!("{events:?}")
+                    };
+                    assert_eq!(message.text(), text);
+                    assert_eq!(message.reasoning().as_deref(), reasoning);
+                    assert_eq!(finish_reason.is_stop(), stopped);
+                    if compat && generated.contains("tool=") {
+                        assert_eq!(
+                            message.tool_calls().next().unwrap().arguments,
+                            r#"{"value":"STOP"}"#
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// The output grammar for one `search` tool with `strict` under `parser`.

@@ -5,6 +5,7 @@
 
 pub use decoded::{
     DecodedTextEvent, Finished, SampledDelta, TextDecodeOptions, decoded_text_event_stream,
+    decoded_text_event_stream_with_scope,
 };
 pub use logprobs::{
     DecodedLogprobs, DecodedPositionLogprobs, DecodedPromptLogprobs, DecodedTokenLogprob,

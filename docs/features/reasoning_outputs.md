@@ -572,3 +572,18 @@ Finally, you can enable reasoning for the model by using the `--reasoning-parser
 ```bash
 vllm serve <model_tag> --reasoning-parser example
 ```
+
+### Stop strings with Rust Kimi K3
+
+Send `"kimi_kvv_compat": true` on `/v1/chat/completions` to enable
+response-only stop matching with the native Rust `kimi_k3` unified parser.
+The default is `false`, so a stop string can match inside reasoning, tool
+arguments, or channel headers. See
+[Rust Kimi K3 rendering](../serving/online_serving/renderer.md#rust-kimi-k3-rendering)
+for the other fixes controlled by this field.
+
+With compatibility enabled, user-provided stop strings match only
+visible response content. Occurrences inside reasoning, tool arguments, or
+XTML channel headers do not terminate generation. A match in content uses the
+existing text-layer truncation, token accounting, and engine cancellation path.
+The content-boundary recognizer is created only for requests with stop strings.

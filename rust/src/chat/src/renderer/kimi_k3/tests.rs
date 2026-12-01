@@ -18,7 +18,10 @@ use crate::ChatRenderer;
 use crate::EffortValue;
 use crate::renderer::kimi_k3::encoding::{CLOSE, END_OF_MSG, IMAGE_PLACEHOLDER, OPEN, SEP};
 use crate::renderer::test_utils::{FixtureRequestOptions, fixture_chat_request};
-use crate::request::{ChatContentPart, ChatMessage, ChatTool, GenerationPromptMode};
+use crate::request::{
+    ChatContentPart, ChatMessage, ChatTool, ChatToolChoice, GenerationPromptMode,
+    ResolvedToolContext,
+};
 use crate::{AssistantContentBlock, AssistantToolCall};
 
 const OPEN_ID: u32 = 256;
@@ -115,8 +118,7 @@ fn render_request(request: &crate::request::ChatRequest) -> String {
     tokenizer.decode(&token_ids, false).unwrap()
 }
 
-/// A tool result that matches no tool call, and replayed tool-call arguments
-/// that are JSON but not an object, are the request's messages' errors.
+/// A tool result that matches no tool call is the request's messages' error.
 #[test]
 fn message_refusals_are_request_errors() {
     let renderer = KimiK3ChatRenderer::new(
@@ -131,14 +133,11 @@ fn message_refusals_are_request_errors() {
             arguments: arguments.to_string(),
         })])
     };
-    for messages in [
-        vec![
-            ChatMessage::user("hi"),
-            call("{}"),
-            ChatMessage::tool_response("{}", "call-unknown"),
-        ],
-        vec![ChatMessage::user("hi"), call("[1]")],
-    ] {
+    for messages in [vec![
+        ChatMessage::user("hi"),
+        call("{}"),
+        ChatMessage::tool_response("{}", "call-unknown"),
+    ]] {
         let request = crate::request::ChatRequest {
             messages,
             ..crate::request::ChatRequest::for_test()
@@ -149,6 +148,109 @@ fn message_refusals_are_request_errors() {
             crate::error::ErrorKind::invalid_param("messages"),
             "{error:?}"
         );
+    }
+}
+
+#[test]
+fn history_arguments_follow_kvv_compat_mode() {
+    for compat in [false, true] {
+        for variant in [KimiK3Variant::K3, KimiK3Variant::K31] {
+            let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+            let renderer = KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), variant);
+            for (arguments, legacy, fixed) in [
+                (
+                    "[1,2]",
+                    None,
+                    "<|open|>json type=\"object\"<|sep|>[1,2]<|close|>json<|sep|>",
+                ),
+                (
+                    "123",
+                    None,
+                    "<|open|>json type=\"object\"<|sep|>123<|close|>json<|sep|>",
+                ),
+                (
+                    " ",
+                    Some(""),
+                    "<|open|>json type=\"object\"<|sep|> <|close|>json<|sep|>",
+                ),
+                (
+                    r#"{"value": {"a": 1,  "b": [2,3]}}"#,
+                    Some(
+                        "<|open|>argument key=\"value\" type=\"object\"<|sep|>{\"a\":1,\"b\":[2,3]}<|close|>argument<|sep|>",
+                    ),
+                    "<|open|>argument key=\"value\" type=\"object\"<|sep|>{\"a\": 1,  \"b\": [2,3]}<|close|>argument<|sep|>",
+                ),
+                (
+                    r#"{"s":"a\nb"}"#,
+                    Some(
+                        "<|open|>argument key=\"s\" type=\"string\"<|sep|>a\nb<|close|>argument<|sep|>",
+                    ),
+                    "<|open|>argument key=\"s\" type=\"string\"<|sep|>a\nb<|close|>argument<|sep|>",
+                ),
+                (
+                    r#"{"x":1e2,"x":1.50} trailing"#,
+                    Some(
+                        "<|open|>json type=\"object\"<|sep|>{\"x\":1e2,\"x\":1.50} trailing<|close|>json<|sep|>",
+                    ),
+                    "<|open|>argument key=\"x\" type=\"number\"<|sep|>1e2<|close|>argument<|sep|><|open|>argument key=\"x\" type=\"number\"<|sep|>1.50<|close|>argument<|sep|>",
+                ),
+            ] {
+                let mut request = crate::ChatRequest::for_test();
+                request.chat_options.kimi_kvv_compat = compat;
+                request.messages = vec![ChatMessage::assistant_blocks(vec![
+                    AssistantContentBlock::Reasoning { text: " ".into() },
+                    AssistantContentBlock::ToolCall(AssistantToolCall {
+                        id: "call".into(),
+                        name: "lookup".into(),
+                        arguments: arguments.into(),
+                    }),
+                ])];
+                let result = renderer.render(&request);
+                if !compat && legacy.is_none() {
+                    assert!(matches!(result, Err(crate::Error::InvalidMessages { .. })));
+                    continue;
+                }
+                let Prompt::TokenIds(ids) = result.unwrap().prompt else {
+                    panic!()
+                };
+                let prompt = tokenizer.decode(&ids, false).unwrap();
+                assert!(
+                    prompt.contains(if compat { fixed } else { legacy.unwrap() }),
+                    "{arguments:?}: {prompt}"
+                );
+                assert_eq!(
+                    prompt.contains("<|open|>think<|sep|> <|close|>think<|sep|>"),
+                    compat
+                );
+                if !compat && arguments == " " {
+                    assert!(!prompt.contains("<|open|>json"));
+                    assert!(!prompt.contains("<|open|>argument"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_none_control_follows_kvv_compat_mode() {
+    for compat in [false, true] {
+        let tokenizer: DynTokenizer = Arc::new(test_tokenizer());
+        let renderer =
+            KimiK3ChatRenderer::new(tokenizer.clone(), Default::default(), KimiK3Variant::K31);
+        for choice in [None, Some(ChatToolChoice::Auto), Some(ChatToolChoice::None)] {
+            let mut request = crate::ChatRequest::for_test();
+            request.chat_options.kimi_kvv_compat = compat;
+            request.tool_context =
+                ResolvedToolContext::new(&request.messages, vec![], choice.clone(), true).unwrap();
+            let Prompt::TokenIds(ids) = renderer.render(&request).unwrap().prompt else {
+                panic!()
+            };
+            let prompt = tokenizer.decode(&ids, false).unwrap();
+            assert_eq!(
+                prompt.contains("You MUST NOT call any tools in the next message."),
+                compat && choice == Some(ChatToolChoice::None)
+            );
+        }
     }
 }
 

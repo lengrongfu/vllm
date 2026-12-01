@@ -492,9 +492,22 @@ impl ChatLlm {
             render_start.elapsed(),
         );
         let request_id = text_request.request_id.clone();
+        let has_stop_strings = text_request
+            .decode_options
+            .stop_strings
+            .as_ref()
+            .is_some_and(|stops| !stops.is_empty());
         let prepared = self.text.request_processor().prepare(text_request)?;
         let sampling = prepared.effective_sampling();
-        let decoded_streams = self.text.generate_prepared_n(prepared, n).await?;
+        let content_scopes = if has_stop_strings {
+            output_processors.iter().map(|processor| processor.content_scope()).collect()
+        } else {
+            Vec::new()
+        };
+        let decoded_streams = self
+            .text
+            .generate_prepared_n_with_content_scopes(prepared, n, content_scopes)
+            .await?;
 
         output_processors
             .into_iter()

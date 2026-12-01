@@ -5,9 +5,11 @@
 //!
 //! Port of Moonshot remote-code `encoding_k3.py::build_chat_segments()`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
-use serde_json::{Map, Value, json};
+use serde::Deserialize;
+use serde_json::{Map, Value, json, value::RawValue};
 use vllm_tokenizer::Tokenizer;
 
 use super::super::MediaPartSource;
@@ -31,14 +33,16 @@ const DEFAULT_THINKING_EFFORT: &str = "max";
 /// K3 prompt encoder preserving Python's per-segment tokenization boundaries.
 pub(super) struct K3TokenWriter<'a> {
     tokenizer: &'a dyn Tokenizer,
+    kvv_compat: bool,
     token_ids: Vec<u32>,
     media_order: Vec<MediaPartSource>,
 }
 
 impl<'a> K3TokenWriter<'a> {
-    pub(super) fn new(tokenizer: &'a dyn Tokenizer) -> Self {
+    fn new(tokenizer: &'a dyn Tokenizer, kvv_compat: bool) -> Self {
         Self {
             tokenizer,
+            kvv_compat,
             token_ids: Vec::new(),
             media_order: Vec::new(),
         }
@@ -94,7 +98,7 @@ pub(super) fn render_request_with_media_order(
     let thinking = reasoning.is_enabled();
     let thinking_effort = reasoning.effort().and_then(EffortValue::as_str);
     let tools = request_tools(request);
-    let mut out = K3TokenWriter::new(tokenizer);
+    let mut out = K3TokenWriter::new(tokenizer, request.chat_options.kimi_kvv_compat);
 
     if !tools.is_empty() {
         write_tool_declare(&mut out, tools, false)?;
@@ -231,9 +235,12 @@ pub(super) fn render_request_with_media_order(
                  You MUST call tools in the next message.",
             )?;
         }
-        // Emit only when tools are present: Rust defaults tool_choice to None
-        // for tool-free requests, which must not inject a tool-choice message.
-        ChatToolChoice::None if !request.tools().is_empty() => {
+        // Preserve an explicit choice even without tools. An implicit None
+        // for a tool-free request must not inject a tool-choice message.
+        ChatToolChoice::None
+            if (out.kvv_compat && request.tool_context.explicit_none)
+                || !request.tools().is_empty() =>
+        {
             write_internal_system(
                 &mut out,
                 "tool-choice",
@@ -427,7 +434,11 @@ fn write_assistant_message(
     // In non-thinking mode the channel is dropped entirely.
     if thinking {
         write_open_tag(out, "think", &[])?;
-        if !reasoning.trim().is_empty() {
+        if if out.kvv_compat {
+            !reasoning.is_empty()
+        } else {
+            !reasoning.trim().is_empty()
+        } {
             out.ordinary(&reasoning)?;
         }
         write_close_tag(out, "think")?;
@@ -464,17 +475,35 @@ fn write_assistant_tool_call(
         ],
     )?;
 
-    let (args, json_block) = normalize_tool_arguments(&tool_call.arguments)?;
-    if let Some(raw) = json_block {
-        write_open_tag(out, "json", &[("type", "object")])?;
-        out.ordinary(&raw)?;
-        write_close_tag(out, "json")?;
+    if out.kvv_compat {
+        if let Some(arguments) = parse_arguments_object(&tool_call.arguments) {
+            for argument in arguments {
+                write_open_tag(
+                    out,
+                    "argument",
+                    &[("key", argument.key.as_str()), ("type", argument.typ)],
+                )?;
+                out.ordinary(&argument.text)?;
+                write_close_tag(out, "argument")?;
+            }
+        } else if !tool_call.arguments.is_empty() {
+            write_open_tag(out, "json", &[("type", "object")])?;
+            out.ordinary(&tool_call.arguments)?;
+            write_close_tag(out, "json")?;
+        }
     } else {
-        for (key, value) in args {
-            let typ = xtml_type(&value);
-            write_open_tag(out, "argument", &[("key", key.as_str()), ("type", typ)])?;
-            out.ordinary(&xtml_value(&value))?;
-            write_close_tag(out, "argument")?;
+        let (args, json_block) = normalize_tool_arguments(&tool_call.arguments)?;
+        if let Some(raw) = json_block {
+            write_open_tag(out, "json", &[("type", "object")])?;
+            out.ordinary(&raw)?;
+            write_close_tag(out, "json")?;
+        } else {
+            for (key, value) in args {
+                let typ = xtml_type(&value);
+                write_open_tag(out, "argument", &[("key", key.as_str()), ("type", typ)])?;
+                out.ordinary(&xtml_value(&value))?;
+                write_close_tag(out, "argument")?;
+            }
         }
     }
 
@@ -600,6 +629,54 @@ fn xtml_value(value: &Value) -> String {
         Value::String(text) => text.clone(),
         other => compact_json(other).unwrap_or_else(|_| other.to_string()),
     }
+}
+
+struct XtmlArgument<'a> {
+    key: String,
+    typ: &'static str,
+    text: Cow<'a, str>,
+}
+
+/// Read one object level, preserving key order, duplicates, and non-string JSON.
+fn parse_arguments_object(arguments: &str) -> Option<Vec<XtmlArgument<'_>>> {
+    const WHITESPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+    let mut rest = arguments.trim_start_matches(WHITESPACE).strip_prefix('{')?;
+    rest = rest.trim_start_matches(WHITESPACE);
+    let mut args = Vec::new();
+    if rest.starts_with('}') {
+        return Some(args);
+    }
+    loop {
+        if !rest.starts_with('"') {
+            return None;
+        }
+        let (key, after_key) = next_argument_value::<String>(rest)?;
+        rest = after_key.trim_start_matches(WHITESPACE).strip_prefix(':')?;
+        let (value, after_value) = next_argument_value::<&RawValue>(rest)?;
+        let raw = value.get();
+        let (typ, text) = match raw.as_bytes()[0] {
+            b'"' => ("string", Cow::Owned(serde_json::from_str(raw).ok()?)),
+            b'{' => ("object", Cow::Borrowed(raw)),
+            b'[' => ("array", Cow::Borrowed(raw)),
+            b't' | b'f' => ("boolean", Cow::Borrowed(raw)),
+            b'n' => ("null", Cow::Borrowed(raw)),
+            _ => ("number", Cow::Borrowed(raw)),
+        };
+        args.push(XtmlArgument { key, typ, text });
+        rest = after_value.trim_start_matches(WHITESPACE);
+        match rest.as_bytes().first()? {
+            b'}' => return Some(args),
+            b',' => rest = rest[1..].trim_start_matches(WHITESPACE),
+            _ => return None,
+        }
+    }
+}
+
+/// Deserialize one value and keep the unconsumed suffix.
+fn next_argument_value<'a, T: Deserialize<'a>>(input: &'a str) -> Option<(T, &'a str)> {
+    let mut values = serde_json::Deserializer::from_str(input).into_iter::<T>();
+    let value = values.next()?.ok()?;
+    Some((value, &input[values.byte_offset()..]))
 }
 
 fn write_open_tag(out: &mut K3TokenWriter<'_>, tag: &str, attrs: &[(&str, &str)]) -> Result<()> {

@@ -231,6 +231,12 @@ mod tests {
 
 /// Incremental parser that extracts reasoning and tool-call events from assistant output.
 pub trait UnifiedParser: Send {
+    /// A lightweight recognizer for content boundaries, when the protocol
+    /// distinguishes content from reasoning and tool markup.
+    fn content_scope(&self) -> Option<Box<dyn vllm_tokenizer::DecodedTextScope>> {
+        None
+    }
+
     /// Construct a boxed parser instance for one request stream.
     fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
     where

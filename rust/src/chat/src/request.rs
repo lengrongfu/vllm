@@ -465,10 +465,7 @@ pub enum GenerationPromptMode {
     NoGenerationPrompt,
 }
 
-/// Chat-template-related request options.
-///
-/// These are the small subset of chat controls that currently affect prompt
-/// rendering in `vllm-chat`.
+/// Chat-specific request options.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatOptions {
     /// Controls whether rendering starts a new assistant turn, continues the
@@ -493,6 +490,10 @@ pub struct ChatOptions {
 
     /// Additional keyword arguments exposed to the chat template.
     pub template_kwargs: HashMap<String, Value>,
+
+    /// Enable Kimi KVV rendering, bounded XTML grammar, and content-only stops.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kimi_kvv_compat: bool,
 }
 
 impl Default for ChatOptions {
@@ -503,6 +504,7 @@ impl Default for ChatOptions {
             reasoning_effort: None,
             response_format: None,
             template_kwargs: HashMap::new(),
+            kimi_kvv_compat: false,
         }
     }
 }
@@ -563,6 +565,9 @@ impl From<&ChatToolChoice> for xgrammar_structural_tag::ToolChoice {
 /// Resolved tool state shared by rendering, output parsing, and constraints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedToolContext {
+    /// Preserve the explicit no-tools directive for native prompt encoders.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_none: bool,
     /// Request-level tools rendered before the ordered chat history.
     pub initial_tools: Vec<ChatTool>,
     /// Request-level and message-scoped tools available for this generation.
@@ -615,6 +620,7 @@ impl ResolvedToolContext {
 
         // With no tool available, `auto` (also the default) has nothing to
         // call and means `none`, while `required` cannot be satisfied.
+        let explicit_none = matches!(requested_tool_choice, Some(ChatToolChoice::None));
         let tool_choice = match requested_tool_choice {
             None | Some(ChatToolChoice::Auto) if effective_tools.is_empty() => ChatToolChoice::None,
             None => ChatToolChoice::Auto,
@@ -646,6 +652,7 @@ impl ResolvedToolContext {
         }
 
         Ok(Self {
+            explicit_none,
             initial_tools,
             effective_tools,
             tool_choice,
@@ -683,6 +690,7 @@ impl ResolvedToolContext {
 impl Default for ResolvedToolContext {
     fn default() -> Self {
         Self {
+            explicit_none: false,
             initial_tools: Vec::new(),
             effective_tools: Vec::new(),
             tool_choice: ChatToolChoice::None,

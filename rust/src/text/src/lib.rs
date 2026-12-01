@@ -320,14 +320,25 @@ impl TextLlm {
 
     /// Submit one already prepared request as `n` parallel samples and stream
     /// each sample's incrementally decoded text, in index order.
-    pub async fn generate_prepared_n(
+    pub fn generate_prepared_n(
+        &self,
+        prepared: PreparedTextRequest,
+        n: NonZeroU32,
+    ) -> impl Future<Output = Result<Vec<impl TextOutputStream + use<>>>> {
+        self.generate_prepared_n_with_content_scopes(prepared, n, Vec::new())
+    }
+
+    /// Submit prepared samples with a separate stop-matching scope per sample.
+    pub async fn generate_prepared_n_with_content_scopes(
         &self,
         PreparedTextRequest {
             text_request,
             generate_request,
         }: PreparedTextRequest,
         n: NonZeroU32,
+        content_scopes: Vec<Option<Box<dyn vllm_tokenizer::DecodedTextScope>>>,
     ) -> Result<Vec<impl TextOutputStream + use<>>> {
+        let mut content_scopes = content_scopes.into_iter();
         // Like Python's `SamplingParams`, checked against the resolved
         // temperature, after model generation-config defaults. Python raises a
         // positive temperature below 0.01 to 0.01 first, so only zero is greedy.
@@ -340,12 +351,13 @@ impl TextLlm {
         Ok(raw_streams
             .into_iter()
             .map(|raw_stream| {
-                output::decoded_text_event_stream(
+                output::decoded_text_event_stream_with_scope(
                     text_request.request_id.clone(),
                     tokenizer.clone(),
                     raw_stream,
                     text_request.decode_options.clone(),
                     text_request.intermediate,
+                    content_scopes.next().flatten(),
                 )
             })
             .collect())

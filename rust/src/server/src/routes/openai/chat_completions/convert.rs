@@ -201,6 +201,7 @@ pub(super) fn prepare_chat_request(
             stream_interval: request.stream_interval,
         },
         chat_options: ChatOptions {
+            kimi_kvv_compat: request.kimi_kvv_compat,
             generation_prompt_mode,
             chat_template: request.chat_template,
             reasoning_effort: request.reasoning_effort.map(|effort| effort.as_str().into()),

@@ -8,6 +8,20 @@ mod attribution;
 use attribution::AttributedTextBuffer;
 pub use attribution::{DecodedText, TokenAnchor, TokenAttribution};
 
+/// Recognize the contiguous content region in cumulative decoded output.
+/// Protocol implementations inspect token identities; text consumers own the
+/// policies applied to the returned byte range.
+pub trait DecodedTextScope: Send {
+    /// Observe one token, returning the current content region if one exists.
+    /// An incomplete structural marker is excluded until its meaning is known.
+    fn advance(
+        &mut self,
+        token_id: u32,
+        output: &str,
+        new_bytes: usize,
+    ) -> Option<std::ops::Range<usize>>;
+}
+
 /// Stateful incremental decoder that emits text chunks one token at a time.
 pub trait IncrementalDecoder: Send {
     /// Push one generated token and return how many new string bytes were

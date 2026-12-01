@@ -98,6 +98,12 @@ pub type DynChatEventStream = Pin<Box<dyn Stream<Item = Result<ChatEvent>> + Sen
 /// [`Self::build_output_grammar`], in that order, both before
 /// [`Self::process`].
 pub trait ChatOutputProcessor: Send {
+    /// Recognize content boundaries for text-level stop matching after prompt
+    /// initialization. Constructed only for requests with stop strings.
+    fn content_scope(&self) -> Option<Box<dyn vllm_tokenizer::DecodedTextScope>> {
+        None
+    }
+
     /// Initialize request-scoped parser state from the final prompt token IDs.
     fn initialize(&mut self, _prompt_token_ids: &[u32]) -> Result<()> {
         Ok(())

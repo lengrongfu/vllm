@@ -3184,6 +3184,137 @@ async fn render_glm_tools_for_none_follow_server_exclusion_setting() {
     }
 }
 
+/// Each request chooses its history rendering and XTML grammar on one backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn kimi_kvv_compat_is_selected_per_render_request() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("config.json"),
+        r#"{"model_type":"kimi_k31"}"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("tokenizer.json"), "{}").unwrap();
+    let files = vllm_text::backend::hf::ResolvedModelFiles::new(dir.path().to_str().unwrap(), None)
+        .await
+        .unwrap();
+    let mut tokenizer = TestTokenizer::new();
+    for (i, token) in ["<|open|>", "<|close|>", "<|sep|>", "<|end_of_msg|>"].into_iter().enumerate()
+    {
+        tokenizer = tokenizer.with_special_token(token, 256 + i as u32);
+    }
+    let backend = Arc::new(
+        vllm_chat::HfChatBackend::from_resolved_model_files(
+            files,
+            "kimi-test".into(),
+            vllm_chat::LoadModelBackendsOptions {
+                renderer: vllm_chat::RendererSelection::KimiK3,
+                tool_call_parser: vllm_chat::ParserSelection::Explicit("kimi_k3".into()),
+                reasoning_parser: vllm_chat::ParserSelection::Explicit("kimi_k3".into()),
+                language_model_only: true,
+                ..Default::default()
+            },
+            Arc::new(tokenizer.clone()),
+        )
+        .unwrap(),
+    );
+    let mut app = build_render_router(Arc::new(RenderState {
+        model: "kimi-test".into(),
+        served_model_names: ServedModelNames::new(vec!["kimi-test".into()]),
+        max_model_len: Some(4096),
+        text: TextRequestProcessor::new(Arc::new(FakeChatBackend::new()), 4096),
+        chat: ChatRequestProcessor::new(backend, None, None),
+        lora_modules: vec![],
+    }));
+    for (raw, expected) in [
+        (
+            "[1,2]",
+            "<|open|>json type=\"object\"<|sep|>[1,2]<|close|>json<|sep|>",
+        ),
+        (
+            "123",
+            "<|open|>json type=\"object\"<|sep|>123<|close|>json<|sep|>",
+        ),
+        (
+            " ",
+            "<|open|>json type=\"object\"<|sep|> <|close|>json<|sep|>",
+        ),
+        (
+            r#"{"value":{"a": 1,  "b":[2,3]}}"#,
+            "<|open|>argument key=\"value\" type=\"object\"<|sep|>{\"a\": 1,  \"b\":[2,3]}<|close|>argument<|sep|>",
+        ),
+    ] {
+        for (mode, explicit_none) in [Some(true), None, Some(false)]
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
+            let compat = mode.unwrap_or(false);
+            let mut request = json!({"model":"kimi-test", "reasoning_effort":"max", "messages":[
+                {"role":"user","content":"continue"},
+                {"role":"assistant","reasoning_content":" ","tool_calls":[
+                    {"id":"call","type":"function","function":{"name":"lookup","arguments":raw}}
+                ]}
+            ]});
+            if let Some(enabled) = mode {
+                request["kimi_kvv_compat"] = json!(enabled);
+            }
+            if explicit_none {
+                request["tool_choice"] = json!("none");
+            }
+            let (status, response) =
+                post_json(&mut app, "/v1/chat/completions/render", request).await;
+            if !compat && matches!(raw, "[1,2]" | "123") {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+                assert!(response.to_string().contains("must be a JSON object"));
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK, "{response}");
+            let ids: Vec<u32> = serde_json::from_value(response["token_ids"].clone()).unwrap();
+            let prompt = tokenizer.decode(&ids, false).unwrap();
+            let expected = if compat {
+                expected.to_owned()
+            } else if raw == " " {
+                assert!(!prompt.contains("<|open|>json"));
+                assert!(!prompt.contains("<|open|>argument"));
+                String::new()
+            } else {
+                expected.replace("{\"a\": 1,  \"b\":[2,3]}", "{\"a\":1,\"b\":[2,3]}")
+            };
+            assert!(prompt.contains(&expected), "{prompt}");
+            assert_eq!(
+                prompt.contains("<|open|>think<|sep|> <|close|>think<|sep|>"),
+                compat
+            );
+            assert_eq!(
+                prompt.contains("You MUST NOT call any tools"),
+                compat && explicit_none
+            );
+        }
+    }
+
+    let mut tool_request = json!({
+        "model": "kimi-test",
+        "messages": [{"role": "user", "content": "Look up the value"}],
+        "tool_choice": "required",
+        "tools": [{"type": "function", "function": {"name": "lookup", "strict": true,
+            "parameters": {"type": "object", "properties": {
+                "value": {"type": "string", "minLength": 5000}
+            }, "required": ["value"]}
+        }}]
+    });
+    let (status, response) = post_json(
+        &mut app,
+        "/v1/chat/completions/render",
+        tool_request.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    tool_request["kimi_kvv_compat"] = json!(true);
+    let (status, response) = post_json(&mut app, "/v1/chat/completions/render", tool_request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert!(response.to_string().contains("unsupported Kimi bounded-string schema"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn render_chat_response_can_be_submitted_to_generate_unchanged() {

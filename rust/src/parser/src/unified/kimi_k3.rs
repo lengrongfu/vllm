@@ -48,6 +48,7 @@
 //! Python parser. With token attribution only the special tokens close a block.
 
 mod grammar;
+mod scope;
 
 use vllm_tokenizer::{DecodedText, DynTokenizer, Tokenizer};
 use winnow::ascii::{multispace0 as ws0, multispace1 as ws1};
@@ -257,6 +258,7 @@ enum CallBody {
 
 /// Unified parser for Kimi K3 XTML think / response / tools channels.
 pub struct KimiK3UnifiedParser {
+    kvv_compat: bool,
     buffer: DecodedText,
     mode: KimiK3Mode,
     markers: Markers,
@@ -272,6 +274,7 @@ impl KimiK3UnifiedParser {
         let special_tokens = SpecialTokens::new(tokenizer.as_ref())?;
 
         Ok(Self {
+            kvv_compat: false,
             buffer: DecodedText::default(),
             mode: KimiK3Mode::default(),
             markers: Markers::new(&special_tokens),
@@ -279,6 +282,12 @@ impl KimiK3UnifiedParser {
             tokenizer,
             special_tokens,
         })
+    }
+
+    /// Enable the Kimi KVV grammar and response-only stop fixes.
+    pub fn with_kvv_compat(mut self, enabled: bool) -> Self {
+        self.kvv_compat = enabled;
+        self
     }
 
     /// Detect the prefilled generation channel from the prompt tail.
@@ -437,6 +446,13 @@ impl KimiK3UnifiedParser {
 }
 
 impl UnifiedParser for KimiK3UnifiedParser {
+    fn content_scope(&self) -> Option<Box<dyn vllm_tokenizer::DecodedTextScope>> {
+        self.kvv_compat.then(|| {
+            Box::new(scope::ContentScope::new(&self.mode, &self.special_tokens))
+                as Box<dyn vllm_tokenizer::DecodedTextScope>
+        })
+    }
+
     fn create(tools: &[Tool], tokenizer: DynTokenizer) -> Result<Box<dyn UnifiedParser>>
     where
         Self: Sized + 'static,
@@ -459,7 +475,7 @@ impl UnifiedParser for KimiK3UnifiedParser {
         &self,
         ctx: &OutputGrammarContext<'_>,
     ) -> output_grammar::Result<Option<BuiltOutputGrammar>> {
-        grammar::build_output_grammar(&self.mode, ctx)
+        grammar::build_output_grammar(&self.mode, ctx, self.kvv_compat)
     }
 
     fn parse_into(&mut self, delta: DecodedText, output: &mut UnifiedParserOutput) -> Result<()> {

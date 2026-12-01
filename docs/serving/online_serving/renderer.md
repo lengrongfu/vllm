@@ -26,6 +26,37 @@ vllm serve <model> --enable-scale-out
 - [Responses Render API](renderer.md) (`/v1/responses/render`)
     - Render a self-contained Responses request
 
+## Rust Kimi K3 rendering
+
+On the native Rust frontend for Kimi K3 and K3.1, set the top-level JSON
+field `kimi_kvv_compat` to `true` on `/v1/chat/completions` to enable the
+KVV rendering, bounded XTML string grammar, and response-only stop fixes
+together. Omitting the field or setting it to `false` keeps the original
+behavior. A gateway can inject this field into forwarded requests and
+change its value for subsequent requests without restarting vLLM.
+
+```json
+{
+  "model": "kimi-k3.1-pro",
+  "messages": [{"role": "user", "content": "Hello"}],
+  "kimi_kvv_compat": true
+}
+```
+
+The chat `/tokenize` and `/v1/chat/completions/render` routes also accept
+the field for prompt rendering. The render route also uses the chosen
+grammar when preparing a generation request.
+
+With compatibility enabled, the native Rust renderer preserves historical tool
+arguments as encoded by the checkpoint: strings are decoded, while nested JSON
+values and number spellings retain their original text. Non-object or malformed
+arguments, including whitespace-only arguments, use the raw JSON block. Empty
+arguments emit no argument block. Whitespace-only reasoning is preserved.
+
+An explicitly supplied `tool_choice="none"` adds the checkpoint's tool-choice
+control message even when no tools are declared. Omitting `tool_choice` from a
+tool-free request does not add that message.
+
 ## Rust raw-JSON gRPC rendering
 
 The experimental Rust frontend can render a raw OpenAI Chat Completions JSON
