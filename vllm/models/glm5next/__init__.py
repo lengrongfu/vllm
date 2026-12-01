@@ -14,3 +14,11 @@ __all__ = [
     "Glm5NextForConditionalGeneration",
     "Glm5NextMTP",
 ]
+
+
+def __getattr__(name):
+    if name == "Glm5NextDFlyForCausalLM":
+        from .common.dfly import Glm5NextDFlyForCausalLM
+
+        return Glm5NextDFlyForCausalLM
+    raise AttributeError(name)
