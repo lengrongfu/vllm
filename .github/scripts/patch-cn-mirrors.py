@@ -13,6 +13,7 @@ import re
 import sys
 
 NEXUS = "http://10.20.100.230:8081/repository/pypi-group/simple"
+PYPI = "https://pypi.org/simple"
 
 # Docker scopes ARG per stage. The global PIP_INDEX_URL / UV_INDEX_URL block
 # sits above the first FROM, so `base` never saw it and uv there resolved
@@ -55,6 +56,7 @@ GIT_REDIRECT = (
 )
 
 RT_ANCHOR = "FROM ${FINAL_BASE_IMAGE} AS vllm-runtime-base"
+OPENAI_BASE = "FROM vllm-base AS vllm-openai-base\n"
 
 NEXUS_HOST = "http://10.20.100.230:8081"
 
@@ -63,21 +65,27 @@ NEXUS_HOST = "http://10.20.100.230:8081"
 # to substitute, which keeps this working when the base image moves to another
 # AlmaLinux point release -- the proxies are rooted at the distro, not a
 # version.
-DNF_ANCHOR = "# Install system dependencies including build tools. The PyTorch manylinux"
+DNF_ANCHOR = (
+    "# Install system dependencies including build tools. The PyTorch manylinux"
+)
 DNF_REDIRECT = (
     "RUN rm -f /etc/yum.repos.d/*.repo \\\n"
     "    && printf '%s\\n' \\\n"
     "        '[baseos]' 'name=AlmaLinux $releasever - BaseOS' \\\n"
-    f"        'baseurl={NEXUS_HOST}/repository/almalinux/$releasever/BaseOS/$basearch/os/' \\\n"
+    f"        'baseurl={NEXUS_HOST}/repository/almalinux/$releasever/BaseOS/"
+    "$basearch/os/' \\\n"
     "        'gpgcheck=0' 'enabled=1' \\\n"
     "        '[appstream]' 'name=AlmaLinux $releasever - AppStream' \\\n"
-    f"        'baseurl={NEXUS_HOST}/repository/almalinux/$releasever/AppStream/$basearch/os/' \\\n"
+    f"        'baseurl={NEXUS_HOST}/repository/almalinux/$releasever/AppStream/"
+    "$basearch/os/' \\\n"
     "        'gpgcheck=0' 'enabled=1' \\\n"
     "        '[extras]' 'name=AlmaLinux $releasever - Extras' \\\n"
-    f"        'baseurl={NEXUS_HOST}/repository/almalinux/$releasever/extras/$basearch/os/' \\\n"
+    f"        'baseurl={NEXUS_HOST}/repository/almalinux/$releasever/extras/"
+    "$basearch/os/' \\\n"
     "        'gpgcheck=0' 'enabled=1' \\\n"
     "        '[epel]' 'name=EPEL $releasever' \\\n"
-    f"        'baseurl={NEXUS_HOST}/repository/epel/$releasever/Everything/$basearch/' \\\n"
+    f"        'baseurl={NEXUS_HOST}/repository/epel/$releasever/Everything/"
+    "$basearch/' \\\n"
     "        'gpgcheck=0' 'enabled=1' \\\n"
     "        > /etc/yum.repos.d/cn.repo\n"
     "\n"
@@ -99,9 +107,9 @@ CARGO_REPO = "http://10.20.100.230:8081/repository/cargo"
 # git-fetch-with-cli matters: two crates come from GitHub over git, and cargo's
 # built-in libgit2 ignores the system-wide insteadOf redirect that every other
 # fetch in this build relies on. Shelling out to git honours it.
-RUST_ANCHOR = (
-    "# Copy only the Rust build inputs; build_rust.sh publishes artifacts needed"
-)
+#
+# The anchor stops before the script's path, so it survives the script moving.
+RUST_ANCHOR = "# Copy only the Rust build inputs;"
 RUST_SETUP = (
     f"ENV RUSTUP_DIST_SERVER={CARGO_REPO}\n"
     f"ENV RUSTUP_UPDATE_ROOT={CARGO_REPO}/rustup\n"
@@ -115,11 +123,14 @@ RUST_SETUP = (
     "'[net]' 'git-fetch-with-cli = true' > ${CARGO_HOME}/config.toml \\\n"
     # rustup-init dispatches on argv[0]; any other name and it looks for a
     # toolchain proxy by that name and exits.
-    '    && curl -sSfL -o /tmp/rustup-init "${RUSTUP_UPDATE_ROOT}/dist/x86_64-unknown-linux-gnu/rustup-init" \\\n'
+    "    && curl -sSfL -o /tmp/rustup-init "
+    '"${RUSTUP_UPDATE_ROOT}/dist/x86_64-unknown-linux-gnu/rustup-init" \\\n'
     "    && chmod +x /tmp/rustup-init \\\n"
-    "    && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain none \\\n"
+    "    && /tmp/rustup-init -y --no-modify-path --profile minimal "
+    "--default-toolchain none \\\n"
     "    && rm /tmp/rustup-init \\\n"
-    "    && rustup toolchain install \"$(tr -d ' \"' < rust-toolchain.toml | sed -n 's/^channel=//p')\"\n"
+    "    && rustup toolchain install "
+    "\"$(tr -d ' \"' < rust-toolchain.toml | sed -n 's/^channel=//p')\"\n"
     "\n"
 )
 
@@ -169,6 +180,13 @@ def main() -> int:
     for anchor, replacement in (
         (UV_ANCHOR, DECL + GIT_REDIRECT + UV_ANCHOR),
         (RT_ANCHOR, RT_ANCHOR + "\n" + DECL),
+        (
+            OPENAI_BASE,
+            OPENAI_BASE + "RUN --mount=type=cache,target=/opt/uv/cache "
+            "uv pip install --system redhare==0.8.0rc2 || "
+            f"uv pip install --system --find-links {PYPI}/redhare/ "
+            "redhare==0.8.0rc2\n",
+        ),
         (RUST_ANCHOR, RUST_SETUP + RUST_ANCHOR),
         (DNF_ANCHOR, DNF_REDIRECT + DNF_ANCHOR),
     ):
@@ -204,6 +222,13 @@ def main() -> int:
         r"--index-url https://flashinfer\.ai/whl/cu(?:\$\([^)]*\)|[^\s;\\])*",
         "--index-url " + NEXUS,
         dockerfile,
+    )
+
+    # Upstream names PyPI on the command line beside the PyTorch index, and a
+    # flag beats the UV_INDEX_URL the stage inherits, so these installs --
+    # torch among them -- would skip Nexus and resolve against pypi.org.
+    dockerfile = dockerfile.replace(
+        "--extra-index-url " + PYPI, "--extra-index-url " + NEXUS
     )
 
     # The ep_kernels stage pulls NVSHMEM from developer.download.nvidia.com,
@@ -272,12 +297,12 @@ def main() -> int:
 
     # A doc-comment URL is fine; no index may still resolve there.
     leftover = re.search(
-        r"(--index-url|--extra-index-url) https://flashinfer\.ai",
+        r"(--index-url|--extra-index-url) https://(flashinfer\.ai|pypi\.org)",
         dockerfile + requirements,
     )
     if leftover:
         print(
-            f"an index still points at flashinfer.ai: {leftover.group(0)}",
+            f"an index still points off the LAN: {leftover.group(0)}",
             file=sys.stderr,
         )
         return 1
