@@ -113,7 +113,7 @@ def _make_prompt_tokens_details(
             created_cache_tokens=five + hour,
             cache_write_tokens=five + hour,
             multimodal_tokens=mm_token_counts or None,
-            kimi_cache_creation={
+            cache_creation={
                 "ephemeral_5m_input_tokens": five,
                 "ephemeral_1h_input_tokens": hour,
             },
@@ -480,9 +480,9 @@ class OpenAIServingChat(GenerateBaseServing):
                 if sampling_params.cache_ttl_ms == 300_000
                 else (0, written)
             )
-            request._kimi_cache_receipt = (read, five, hour)
+            request._cache_receipt = (read, five, hour)
             if raw_request is not None:
-                raw_request.state.kimi_cache_headers = {
+                raw_request.state.cache_write_headers = {
                     "Msh-Usage-Cache-Write-Tokens-5m": str(five),
                     "Msh-Usage-Cache-Write-Tokens-1h": str(hour),
                 }
@@ -724,7 +724,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                     num_cached_tokens,
                                     num_cache_creation_tokens,
                                     mm_token_counts,
-                                    request._kimi_cache_receipt,
+                                    request._cache_receipt,
                                 ),
                             )
 
@@ -977,7 +977,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cached_tokens,
                     num_cache_creation_tokens,
                     mm_token_counts,
-                    request._kimi_cache_receipt,
+                    request._cache_receipt,
                 )
 
                 # In streaming, metrics ride on this final usage chunk, which is
@@ -1207,7 +1207,7 @@ class OpenAIServingChat(GenerateBaseServing):
             final_res.num_cached_tokens,
             final_res.num_cache_creation_tokens,
             mm_token_counts,
-            request._kimi_cache_receipt,
+            request._cache_receipt,
         )
 
         request_metadata.final_usage_info = usage

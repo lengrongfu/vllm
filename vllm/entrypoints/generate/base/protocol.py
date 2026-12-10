@@ -9,7 +9,9 @@ from typing import Annotated, Any, Literal, TypeAlias
 from pydantic import (
     BaseModel,
     BeforeValidator,
+    ConfigDict,
     Field,
+    field_validator,
     model_serializer,
 )
 
@@ -50,6 +52,26 @@ PRIORITY_MAX = 2**31 - 1
 
 _CACHE_SALT_FORBIDDEN_CHARS = frozenset("@/\\\x00")
 _MAX_CACHE_SALT_LENGTH = 128
+
+
+class EphemeralCacheTTL(BaseModel):
+    """HTTP retention tiers shared by Chat and Messages requests."""
+
+    model_config = ConfigDict(extra="forbid")
+    ttl: Literal["5m", "1h"] | None = None
+
+    @field_validator("ttl", mode="before")
+    @classmethod
+    def validate_ttl(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("omit ttl or specify 5m or 1h")
+        return value
+
+    @property
+    def milliseconds(self) -> int | None:
+        if self.ttl is None:
+            return None
+        return {"5m": 300_000, "1h": 3_600_000}[self.ttl]
 
 
 def validate_cache_salt(cache_salt: object) -> None:

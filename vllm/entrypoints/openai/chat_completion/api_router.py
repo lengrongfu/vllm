@@ -76,7 +76,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
             content=generator.model_dump(),
             headers={
                 **(metrics_header(metrics_header_format) or {}),
-                **getattr(raw_request.state, "kimi_cache_headers", {}),
+                **getattr(raw_request.state, "cache_write_headers", {}),
             },
         )
 
@@ -84,7 +84,7 @@ async def create_chat_completion(request: ChatCompletionRequest, raw_request: Re
     keep_alive_interval = getattr(args, "sse_keep_alive_interval", 0)
     return StreamingResponse(
         content=with_sse_keep_alive(generator, float(keep_alive_interval)),
-        headers=getattr(raw_request.state, "kimi_cache_headers", None),
+        headers=getattr(raw_request.state, "cache_write_headers", None),
         media_type="text/event-stream",
     )
 

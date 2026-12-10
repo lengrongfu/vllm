@@ -83,13 +83,14 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
         resp = generator.model_dump(exclude_none=True)
         logger.debug("Anthropic Messages Response: %s", resp)
         return JSONResponse(
-            content=resp, headers=getattr(raw_request.state, "kimi_cache_headers", None)
+            content=resp,
+            headers=getattr(raw_request.state, "cache_write_headers", None),
         )
 
     return StreamingResponse(
         content=generator,
         media_type="text/event-stream",
-        headers=getattr(raw_request.state, "kimi_cache_headers", None),
+        headers=getattr(raw_request.state, "cache_write_headers", None),
     )
 
 

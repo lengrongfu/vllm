@@ -26,6 +26,7 @@ from vllm.entrypoints.generate.base.protocol import (
     AnyResponseFormat,
     BadWordsParam,
     DeltaMessage,
+    EphemeralCacheTTL,
     FunctionCall,
     FunctionDefinition,
     MMPayload,
@@ -41,7 +42,6 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
 )
-from vllm.entrypoints.serve.engine.kimi_cache import KimiChatCacheOptions
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -77,6 +77,10 @@ logger = init_logger(__name__)
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
+
+
+class ChatPromptCacheOptions(EphemeralCacheTTL):
+    mode: Literal["implicit"] = "implicit"
 
 
 class ChatMessage(OpenAIBaseModel):
@@ -515,8 +519,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
-    _kimi_cache_receipt: tuple[int, int, int] | None = PrivateAttr(default=None)
-    prompt_cache_options: KimiChatCacheOptions | None = None
+    _cache_receipt: tuple[int, int, int] | None = PrivateAttr(default=None)
+    prompt_cache_options: ChatPromptCacheOptions | None = None
     cache_salt: str | None = Field(
         default=None,
         min_length=1,

@@ -10,10 +10,10 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
+    EphemeralCacheTTL,
     MMPayload,
     resolve_return_mm_kwargs_alias,
 )
-from vllm.entrypoints.serve.engine.kimi_cache import KimiMessageCacheControl
 
 
 class AnthropicError(BaseModel):
@@ -270,6 +270,10 @@ AnthropicThinkingConfig = Annotated[
 ]
 
 
+class MessageCacheControl(EphemeralCacheTTL):
+    type: Literal["ephemeral"] = "ephemeral"
+
+
 class AnthropicMessagesRequest(BaseModel):
     """Anthropic Messages API request."""
 
@@ -315,7 +319,7 @@ class AnthropicMessagesRequest(BaseModel):
             "Ignored when `mm_payload` is set."
         ),
     )
-    cache_control: KimiMessageCacheControl | None = None
+    cache_control: MessageCacheControl | None = None
     cache_salt: str | None = Field(
         default=None,
         min_length=1,

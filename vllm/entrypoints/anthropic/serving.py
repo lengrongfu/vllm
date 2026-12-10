@@ -48,10 +48,10 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionResponse,
     ChatCompletionStreamResponse,
     ChatCompletionToolsParam,
+    ChatPromptCacheOptions,
 )
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
-from vllm.entrypoints.serve.engine.kimi_cache import KimiChatCacheOptions
 from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse, UsageInfo
 from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
 from vllm.entrypoints.serve.utils.request_logger import RequestLogger
@@ -128,8 +128,8 @@ def _build_anthropic_usage(
         input_tokens = usage.prompt_tokens
 
         if (details := usage.prompt_tokens_details) is not None:
-            if details.kimi_cache_creation is not None:
-                kwargs["cache_creation"] = details.kimi_cache_creation
+            if details.cache_creation is not None:
+                kwargs["cache_creation"] = details.cache_creation
             if (cache_read := details.cached_tokens) is not None:
                 input_tokens -= cache_read
                 kwargs["cache_read_input_tokens"] = cache_read
@@ -745,7 +745,7 @@ class AnthropicServingMessages(OpenAIServingChat):
             min_tokens=anthropic_request.min_tokens,
             watermarking=anthropic_request.watermarking,
             prompt_cache_options=(
-                KimiChatCacheOptions(ttl=control.ttl)
+                ChatPromptCacheOptions(ttl=control.ttl)
                 if (control := getattr(anthropic_request, "cache_control", None))
                 and control.ttl
                 else None
