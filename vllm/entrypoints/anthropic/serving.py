@@ -48,6 +48,7 @@ from vllm.entrypoints.openai.chat_completion.protocol import (
     ChatCompletionResponse,
     ChatCompletionStreamResponse,
     ChatCompletionToolsParam,
+    ChatPromptCacheOptions,
 )
 from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
 from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -118,7 +119,7 @@ def _build_anthropic_usage(
     `completion_tokens` follows `UsageInfo` and may be `None` on
     intermediate stream chunks; we coerce to `0` for the wire format.
     """
-    kwargs = {}
+    kwargs: dict[str, Any] = {}
     if usage is None:
         kwargs["input_tokens"] = 0
         kwargs["output_tokens"] = 0
@@ -127,6 +128,8 @@ def _build_anthropic_usage(
         input_tokens = usage.prompt_tokens
 
         if (details := usage.prompt_tokens_details) is not None:
+            if details.cache_creation is not None:
+                kwargs["cache_creation"] = details.cache_creation
             if (cache_read := details.cached_tokens) is not None:
                 input_tokens -= cache_read
                 kwargs["cache_read_input_tokens"] = cache_read
@@ -741,6 +744,12 @@ class AnthropicServingMessages(OpenAIServingChat):
             top_k=anthropic_request.top_k,
             min_tokens=anthropic_request.min_tokens,
             watermarking=anthropic_request.watermarking,
+            prompt_cache_options=(
+                ChatPromptCacheOptions(ttl=control.ttl)
+                if (control := getattr(anthropic_request, "cache_control", None))
+                and control.ttl
+                else None
+            ),
             cache_salt=anthropic_request.cache_salt,
             kv_transfer_params=anthropic_request.kv_transfer_params,
             ec_transfer_params=anthropic_request.ec_transfer_params,

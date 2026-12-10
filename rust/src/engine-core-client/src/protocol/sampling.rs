@@ -54,6 +54,13 @@ impl RepetitionDetectionParams {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheRetention {
+    pub ttl_ms: u64,
+    pub writer: String,
+    pub scope: String,
+}
+
 /// Engine-core-facing sampling parameters for text generation.
 ///
 /// This is the normalized southbound subset used by the Rust frontend when it
@@ -167,6 +174,9 @@ pub struct EngineCoreSamplingParams {
     /// ignores it; [`EngineCoreClient::call`](crate::EngineCoreClient::call)
     /// batches output deliveries by it.
     pub stream_interval: Option<NonZeroU32>,
+    /// Retention requested by the trusted frontend for this prefill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_retention: Option<CacheRetention>,
 }
 
 impl EngineCoreSamplingParams {
@@ -202,6 +212,7 @@ impl EngineCoreSamplingParams {
             extra_args: None,
             routed_experts_prompt_start: 0,
             stream_interval: None,
+            cache_retention: None,
         }
     }
 }

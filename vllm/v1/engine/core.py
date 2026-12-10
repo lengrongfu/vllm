@@ -470,6 +470,22 @@ class EngineCore:
             block_sizes.pop() if len(block_sizes) == 1 else None
         )
 
+    def supports_cache_ttl(self) -> bool:
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        kv = self.vllm_config.kv_transfer_config
+        return kv is not None and (
+            KVConnectorFactory.get_connector_class(kv).cache_ttl_provider_count(kv) == 1
+        )
+
+    def cache_receipt(self, writer: str, discard: bool = False):
+        connector = self.scheduler.get_kv_connector()
+        if connector is None:
+            return None
+        return connector.cache_retention_control(
+            "discard" if discard else "receipt", writer
+        )
+
     def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         supported_tasks = self.model_executor.supported_tasks
         self._log_pooler_config(supported_tasks)

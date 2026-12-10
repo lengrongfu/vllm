@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 pub(crate) mod convert;
+mod retention;
 mod types;
 mod validate;
 
@@ -73,15 +74,23 @@ pub async fn chat_completions(
     headers: HeaderMap,
     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body?;
+    let Json(mut body) = body?;
     let stream = body.stream;
     let request_context = resolve_request_context(&headers, body.request_id.as_deref())?;
+    let retention = retention::Retention::parse(&mut body, &headers, &request_context.request_id)?;
     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
     let lora_resolution = state
         .resolve_model_with_default_mm_loras(requested_model, body.media_modalities())
         .await;
 
-    let prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    let mut prepared = prepare_chat_request(body, &lora_resolution, request_context)?;
+    if let Some(plan) = &retention {
+        if let Some(salt) = plan.decode_cache_salt() {
+            prepared.chat_request.cache_salt = Some(salt);
+        }
+
+        prepared.chat_request.sampling_params.cache_retention = plan.sampling(&state).await?;
+    }
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(
         "max_completion_tokens",
@@ -126,8 +135,35 @@ pub async fn chat_completions(
                 )
             })
             .collect();
-        let sse_stream =
-            openai_sse_stream(merge_choice_chunk_streams(chunk_streams)).instrument(request_span);
+        let chunks = merge_choice_chunk_streams(chunk_streams);
+        if let Some(plan) = retention {
+            let mut chunks = Box::pin(chunks);
+            let first = chunks
+                .next()
+                .await
+                .transpose()?
+                .ok_or_else(|| server_error!("Empty Chat stream"))?;
+            let receipt = plan.receipt(&state).await?;
+            let chunks =
+                futures::stream::once(future::ready(Ok(first))).chain(chunks).map(move |item| {
+                    item.and_then(|mut chunk| {
+                        if let Some(usage) = chunk.usage.as_mut() {
+                            receipt.apply(usage);
+                        }
+                        if chunk.kv_transfer_params.is_some() {
+                            plan.attach(&mut chunk.kv_transfer_params, receipt)?;
+                        }
+                        Ok(chunk)
+                    })
+                });
+            let mut response = sse_response(
+                openai_sse_stream(chunks).instrument(request_span),
+                api_server_options.sse_keep_alive_interval,
+            );
+            receipt.headers(&mut response);
+            return Ok(response);
+        }
+        let sse_stream = openai_sse_stream(chunks).instrument(request_span);
 
         Ok(sse_response(
             sse_stream,
@@ -148,7 +184,18 @@ pub async fn chat_completions(
         }))
         .instrument(request_span.clone())
         .await?;
-        Ok(Json(merge_choice_responses(responses)).into_response())
+        let mut completion = merge_choice_responses(responses);
+        if let Some(plan) = retention {
+            let receipt = plan.receipt(&state).await?;
+            if let Some(usage) = completion.usage.as_mut() {
+                receipt.apply(usage);
+            }
+            plan.attach(&mut completion.kv_transfer_params, receipt)?;
+            let mut response = Json(completion).into_response();
+            receipt.headers(&mut response);
+            return Ok(response);
+        }
+        Ok(Json(completion).into_response())
     }
 }
 

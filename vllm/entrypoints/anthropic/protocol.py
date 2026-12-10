@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 import vllm.envs as envs
 from vllm.entrypoints.generate.base.protocol import (
+    EphemeralCacheTTL,
     MMPayload,
     resolve_return_mm_kwargs_alias,
 )
@@ -59,6 +60,9 @@ class AnthropicUsage(BaseModel):
     input_tokens: int
     output_tokens: int
     cache_creation_input_tokens: int | None = None
+    cache_creation: dict[str, int] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     cache_read_input_tokens: int | None = None
 
 
@@ -266,6 +270,10 @@ AnthropicThinkingConfig = Annotated[
 ]
 
 
+class MessageCacheControl(EphemeralCacheTTL):
+    type: Literal["ephemeral"] = "ephemeral"
+
+
 class AnthropicMessagesRequest(BaseModel):
     """Anthropic Messages API request."""
 
@@ -311,6 +319,7 @@ class AnthropicMessagesRequest(BaseModel):
             "Ignored when `mm_payload` is set."
         ),
     )
+    cache_control: MessageCacheControl | None = None
     cache_salt: str | None = Field(
         default=None,
         min_length=1,

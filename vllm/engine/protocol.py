@@ -319,6 +319,9 @@ class EngineClient(ABC):
         """Get fault tolerance status of all engines."""
         raise NotImplementedError
 
+    async def get_cache_receipt(self, writer: str) -> tuple[int, int]:
+        raise NotImplementedError
+
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         """Get supported tasks."""
         raise NotImplementedError

@@ -232,6 +232,37 @@ The following extra parameters are supported:
     --8<-- "vllm/entrypoints/openai/chat_completion/protocol.py:chat-completion-extra-params"
     ```
 
+#### Explicit prefix cache retention
+
+Deployments with one retention-capable KV connector can request a sliding
+prefix cache lifetime through `POST /v1/chat/completions`. Set the top-level
+`prompt_cache_options` field on the request, or pass it through the OpenAI
+Python client's `extra_body` argument:
+
+```python
+response = client.chat.completions.create(
+    model=model,
+    messages=messages,
+    extra_body={"prompt_cache_options": {"mode": "implicit", "ttl": "5m"}},
+)
+```
+
+The Chat API accepts `5m` and `1h`. Omitting `ttl` keeps the deployment's
+existing prefix-cache eviction policy. For explicit retention, use a single
+completion. Reusing a retained prefix refreshes its lifetime.
+`usage.prompt_tokens_details.cached_tokens` counts the tokens read, and
+`cache_write_tokens` in the same object counts newly published tokens.
+The `Msh-Usage-Cache-Write-Tokens-5m` and `Msh-Usage-Cache-Write-Tokens-1h`
+response headers report writes per tier. A read that only renews a prefix
+returns zero in both headers. For streamed responses, set
+`stream_options.include_usage` to `true` to receive the final usage record.
+
+For the Rust frontend with separate prefill and decode instances, configure
+the same signing secret of at least 32 bytes in `VLLM_CACHE_RECEIPT_KEY` on
+both sides. When upgrading from `kimi_cache_receipt_v1`, update the decode
+instances first so they can verify both receipt formats before prefill starts
+producing `cache_receipt_v1`.
+
 ### Responses API
 
 Our Responses API is compatible with [OpenAI's Responses API](https://platform.openai.com/docs/api-reference/responses);
