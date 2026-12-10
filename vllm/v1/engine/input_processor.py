@@ -168,6 +168,32 @@ class InputProcessor:
         """
         watermarking: bool | None = None
         if isinstance(params, SamplingParams):
+            if params.kimi_cache_ttl_ms is not None:
+                kv = self.vllm_config.kv_transfer_config
+                from vllm.distributed.kv_transfer.kv_connector.factory import (
+                    KVConnectorFactory,
+                )
+
+                if kv is None or (
+                    KVConnectorFactory.get_connector_class(kv).cache_ttl_provider_count(
+                        kv
+                    )
+                    != 1
+                ):
+                    raise VLLMValidationError(
+                        "Explicit cache TTL requires exactly one retention provider"
+                    )
+                if (
+                    params.kimi_cache_ttl_ms not in (300000, 3600000)
+                    or not params.kimi_cache_writer
+                ):
+                    raise VLLMValidationError(
+                        "Invalid explicit cache retention metadata"
+                    )
+                if params.n != 1:
+                    raise VLLMValidationError(
+                        "Explicit cache TTL supports one completion per request"
+                    )
             supported_generation_tasks = [
                 task for task in supported_tasks if task in GENERATION_TASKS
             ]

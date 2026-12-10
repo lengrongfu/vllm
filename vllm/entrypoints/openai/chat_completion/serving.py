@@ -2,8 +2,10 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import asyncio
+import hashlib
 import itertools
 import time
+import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
 from http import HTTPStatus
@@ -101,8 +103,21 @@ def _make_prompt_tokens_details(
     num_cached_tokens: int | None,
     num_cache_creation_tokens: int | None,
     mm_token_counts: dict[str, int] | None,
+    receipt: tuple[int, int, int] | None = None,
 ) -> PromptTokenUsageInfo | None:
     """Build `prompt_tokens_details` from cached + multimodal token counts."""
+    if receipt is not None:
+        read, five, hour = receipt
+        return PromptTokenUsageInfo(
+            cached_tokens=read,
+            created_cache_tokens=five + hour,
+            cache_write_tokens=five + hour,
+            multimodal_tokens=mm_token_counts or None,
+            kimi_cache_creation={
+                "ephemeral_5m_input_tokens": five,
+                "ephemeral_1h_input_tokens": hour,
+            },
+        )
     if not enable_prompt_tokens_details:
         return None
     if (
@@ -373,6 +388,10 @@ class OpenAIServingChat(GenerateBaseServing):
 
             sampling_params: SamplingParams | BeamSearchParams
             if request.use_beam_search:
+                if request.prompt_cache_options and request.prompt_cache_options.ttl:
+                    return self.create_error_response(
+                        "Explicit cache TTL requires sampling"
+                    )
                 sampling_params = request.to_beam_search_params(
                     max_tokens, self.default_sampling_params
                 )
@@ -408,6 +427,18 @@ class OpenAIServingChat(GenerateBaseServing):
                     data_parallel_rank=data_parallel_rank,
                 )
             else:
+                if sampling_params.kimi_cache_ttl_ms:
+                    writer = uuid.uuid4().hex
+                    sampling_params.kimi_cache_writer = writer
+                    if raw_request is not None:
+                        scope = getattr(raw_request.state, "organization_id", None)
+                        if scope is None:
+                            scope = raw_request.headers.get(
+                                "authorization"
+                            ) or raw_request.headers.get("x-api-key", "")
+                        sampling_params.kimi_cache_scope = hashlib.sha256(
+                            str(scope).encode()
+                        ).hexdigest()
                 generator = self.engine_client.generate(
                     engine_input,
                     sampling_params,
@@ -426,6 +457,48 @@ class OpenAIServingChat(GenerateBaseServing):
 
         assert len(generators) == 1
         (result_generator,) = generators
+
+        if (
+            isinstance(sampling_params, SamplingParams)
+            and sampling_params.kimi_cache_writer
+        ):
+            source = result_generator
+            writer = sampling_params.kimi_cache_writer
+            try:
+                first = await anext(source)
+                if any(o.finish_reason == "error" for o in first.outputs):
+                    raise RuntimeError("Cache request failed before prefill completed")
+                read, written = await self.engine_client.get_kimi_cache_receipt(writer)
+            except BaseException as exc:
+                await source.aclose()
+                if not isinstance(exc, (RuntimeError, StopAsyncIteration)):
+                    raise
+                return self.create_error_response(
+                    str(exc),
+                    err_type="InternalServerError",
+                    status_code=HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            five, hour = (
+                (written, 0)
+                if sampling_params.kimi_cache_ttl_ms == 300_000
+                else (0, written)
+            )
+            request._kimi_cache_receipt = (read, five, hour)
+            if raw_request is not None:
+                raw_request.state.kimi_cache_headers = {
+                    "Msh-Usage-Cache-Write-Tokens-5m": str(five),
+                    "Msh-Usage-Cache-Write-Tokens-1h": str(hour),
+                }
+
+            async def replay():
+                try:
+                    yield first
+                    async for output in source:
+                        yield output
+                finally:
+                    await source.aclose()
+
+            result_generator = replay()
 
         if request.stream:
             return self.chat_completion_stream_generator(
@@ -654,6 +727,7 @@ class OpenAIServingChat(GenerateBaseServing):
                                     num_cached_tokens,
                                     num_cache_creation_tokens,
                                     mm_token_counts,
+                                    request._kimi_cache_receipt,
                                 ),
                             )
 
@@ -906,6 +980,7 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_cached_tokens,
                     num_cache_creation_tokens,
                     mm_token_counts,
+                    request._kimi_cache_receipt,
                 )
 
                 # In streaming, metrics ride on this final usage chunk, which is
@@ -1135,6 +1210,7 @@ class OpenAIServingChat(GenerateBaseServing):
             final_res.num_cached_tokens,
             final_res.num_cache_creation_tokens,
             mm_token_counts,
+            request._kimi_cache_receipt,
         )
 
         request_metadata.final_usage_info = usage

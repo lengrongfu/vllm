@@ -82,9 +82,15 @@ async def create_messages(request: AnthropicMessagesRequest, raw_request: Reques
     elif isinstance(generator, AnthropicMessagesResponse):
         resp = generator.model_dump(exclude_none=True)
         logger.debug("Anthropic Messages Response: %s", resp)
-        return JSONResponse(content=resp)
+        return JSONResponse(
+            content=resp, headers=getattr(raw_request.state, "kimi_cache_headers", None)
+        )
 
-    return StreamingResponse(content=generator, media_type="text/event-stream")
+    return StreamingResponse(
+        content=generator,
+        media_type="text/event-stream",
+        headers=getattr(raw_request.state, "kimi_cache_headers", None),
+    )
 
 
 @router.post(

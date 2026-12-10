@@ -733,6 +733,7 @@ impl Usage {
             prompt_tokens_details: enable_prompt_tokens_details.then_some(PromptTokenUsageInfo {
                 cached_tokens: cached_token_count,
                 created_cache_tokens: cache_creation_token_count,
+                cache_write_tokens: None,
             }),
             completion_tokens_details: reasoning_tokens
                 .map(|reasoning_tokens| CompletionTokenUsageInfo { reasoning_tokens }),
@@ -780,6 +781,8 @@ pub struct PromptTokenUsageInfo {
     /// Prompt tokens newly written to the prefix cache. Python reports it on
     /// chat only; Rust reports it wherever `cached_tokens` is reported.
     pub created_cache_tokens: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<usize>,
 }
 
 /// Mirrors the Python vLLM `CompletionTokenUsageInfo` class.

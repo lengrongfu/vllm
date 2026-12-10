@@ -41,6 +41,7 @@ from vllm.entrypoints.generate.base.protocol import (
     validate_structural_tag_response_format,
     validate_structured_outputs_structural_tag,
 )
+from vllm.entrypoints.serve.engine.kimi_cache import KimiChatCacheOptions
 from vllm.entrypoints.serve.engine.protocol import OpenAIBaseModel, UsageInfo
 from vllm.exceptions import VLLMValidationError
 from vllm.logger import init_logger
@@ -514,6 +515,8 @@ class ChatCompletionRequest(OpenAIBaseModel):
         ),
     )
 
+    _kimi_cache_receipt: tuple[int, int, int] | None = PrivateAttr(default=None)
+    prompt_cache_options: KimiChatCacheOptions | None = None
     cache_salt: str | None = Field(
         default=None,
         min_length=1,
@@ -792,15 +795,28 @@ class ChatCompletionRequest(OpenAIBaseModel):
             prompt_logprobs = self.top_logprobs
 
         extra_args: dict[str, Any] = self.vllm_xargs if self.vllm_xargs else {}
+        ttl_ms = (
+            self.prompt_cache_options.milliseconds
+            if self.prompt_cache_options
+            else None
+        )
+        if ttl_ms is not None:
+            extra_args = {**extra_args, "cache_ttl_ms": ttl_ms}
         if self.kv_transfer_params:
             # Pass in kv_transfer_params via extra_args
             extra_args["kv_transfer_params"] = self.kv_transfer_params
         if self.ec_transfer_params:
             # Pass in ec_transfer_params via extra_args
             extra_args["ec_transfer_params"] = self.ec_transfer_params
+        output_kind = (
+            RequestOutputKind.DELTA if self.stream else RequestOutputKind.FINAL_ONLY
+        )
+        if ttl_ms and not self.stream:
+            output_kind = RequestOutputKind.CUMULATIVE
         return SamplingParams.from_optional(
             n=self.n,
             **sampling_params,
+            kimi_cache_ttl_ms=ttl_ms,
             watermarking=self.watermarking,
             seed=self.seed,
             stop=self.stop,
@@ -818,9 +834,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
             skip_special_tokens=skip_special_tokens,
             spaces_between_special_tokens=self.spaces_between_special_tokens,
             include_stop_str_in_output=self.include_stop_str_in_output,
-            output_kind=(
-                RequestOutputKind.DELTA if self.stream else RequestOutputKind.FINAL_ONLY
-            ),
+            output_kind=output_kind,
             stream_interval=self.stream_interval,
             structured_outputs=self.extract_structured_outputs(),
             logit_bias=self.logit_bias,

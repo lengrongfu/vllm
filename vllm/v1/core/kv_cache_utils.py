@@ -709,6 +709,13 @@ def generate_block_hash_extra_keys(
         lora_extra_keys + mm_extra_keys + cache_salt_keys + prompt_embeds_keys
     )
 
+    if (
+        start_token_idx == 0
+        and (params := getattr(request, "sampling_params", None)) is not None
+        and (ttl := getattr(params, "kimi_cache_ttl_ms", None))
+    ):
+        extra_keys.append(("kimi_cache_ttl_v1", (ttl, params.kimi_cache_scope)))
+
     if not extra_keys:
         return None, new_start_mm_idx
 

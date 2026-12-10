@@ -199,6 +199,7 @@ pub(super) fn prepare_chat_request(
                 request.kv_transfer_params.as_ref(),
             ),
             stream_interval: request.stream_interval,
+            kimi_retention: None,
         },
         chat_options: ChatOptions {
             kimi_kvv_compat: request.kimi_kvv_compat,

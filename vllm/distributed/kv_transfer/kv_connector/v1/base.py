@@ -204,6 +204,17 @@ class KVConnectorBase_V1(ABC):
         return True
 
     @classmethod
+    def cache_ttl_provider_count(cls, config: "KVTransferConfig") -> int:
+        """Number of providers that can authorize and account for cache retention."""
+        return 0
+
+    def kimi_admit(self, request: "Request") -> int:
+        raise NotImplementedError("This connector does not support explicit cache TTL")
+
+    def kimi_control(self, op: str, writer: str, **kwargs: Any) -> Any:
+        return None
+
+    @classmethod
     def kv_cache_access(cls, kv_transfer_config: "KVTransferConfig") -> KVCacheAccess:
         """How the connector's workers reach the device KV cache, as
         `KVCacheAccess` flags, which decide how the extensible KV cache

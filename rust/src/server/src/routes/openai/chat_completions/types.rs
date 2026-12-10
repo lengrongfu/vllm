@@ -261,6 +261,9 @@ pub struct ChatCompletionRequest {
     /// KV transfer parameters for disaggregated serving
     pub kv_transfer_params: Option<HashMap<String, Value>>,
 
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_options: Option<super::retention::CacheOptions>,
+
     /// Encoder cache transfer parameters for disaggregated serving
     pub ec_transfer_params: Option<HashMap<String, Value>>,
 
@@ -352,6 +355,7 @@ impl Default for ChatCompletionRequest {
             routed_experts_prompt_start: None,
             cache_salt: None,
             kv_transfer_params: None,
+            prompt_cache_options: None,
             ec_transfer_params: None,
             vllm_xargs: None,
             repetition_detection: None,

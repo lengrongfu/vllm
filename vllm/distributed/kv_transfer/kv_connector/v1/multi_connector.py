@@ -163,6 +163,15 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         return False
 
     @classmethod
+    def cache_ttl_provider_count(cls, config: "KVTransferConfig") -> int:
+        count = 0
+        for spec in config.kv_connector_extra_config.get("connectors", []):
+            child = KVTransferConfig(**{"engine_id": config.engine_id, **spec})
+            connector = KVConnectorFactory.get_connector_class(child)
+            count += connector.cache_ttl_provider_count(child)
+        return count
+
+    @classmethod
     def all_children_support_hma(cls, kv_transfer_config: "KVTransferConfig") -> bool:
         """Return True only if every configured child connector supports HMA."""
         connectors_config = kv_transfer_config.kv_connector_extra_config.get(
@@ -190,11 +199,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
 
         self._connectors: list[KVConnectorBase_V1] = []
         self._ktc_kv_transfer_config = []
+        self._ttl_providers = []
         for connector_cls, temp_config in self._get_connector_classes_and_configs(
             vllm_config
         ):
             self._connectors.append(connector_cls(temp_config, role, kv_cache_config))
             self._ktc_kv_transfer_config.append(temp_config.kv_transfer_config)
+            assert temp_config.kv_transfer_config is not None
+            count = connector_cls.cache_ttl_provider_count(
+                temp_config.kv_transfer_config
+            )
+            self._ttl_providers.extend([self._connectors[-1]] * count)
 
         assert vllm_config.kv_transfer_config is not None
         self._all_support_hma = MultiConnector.all_children_support_hma(
@@ -214,6 +229,18 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # a single connector to load.
         # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
+
+    def kimi_admit(self, request):
+        if len(self._ttl_providers) != 1:
+            raise ValueError(
+                "Explicit cache TTL requires exactly one retention provider"
+            )
+        return self._ttl_providers[0].kimi_admit(request)
+
+    def kimi_control(self, op, writer, **kwargs):
+        if len(self._ttl_providers) != 1:
+            return None
+        return self._ttl_providers[0].kimi_control(op, writer, **kwargs)
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -521,7 +548,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
         to_return = (0, False)
+        explicit = getattr(request.sampling_params, "kimi_cache_ttl_ms", None)
         for i, c in enumerate(self._connectors):
+            if explicit and c is not self._ttl_providers[0]:
+                continue
             toks, load_async = c.get_num_new_matched_tokens(
                 request, num_computed_tokens
             )

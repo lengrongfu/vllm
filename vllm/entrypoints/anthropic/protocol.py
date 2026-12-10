@@ -13,6 +13,7 @@ from vllm.entrypoints.generate.base.protocol import (
     MMPayload,
     resolve_return_mm_kwargs_alias,
 )
+from vllm.entrypoints.serve.engine.kimi_cache import KimiMessageCacheControl
 
 
 class AnthropicError(BaseModel):
@@ -59,6 +60,9 @@ class AnthropicUsage(BaseModel):
     input_tokens: int
     output_tokens: int
     cache_creation_input_tokens: int | None = None
+    cache_creation: dict[str, int] | None = Field(
+        default=None, exclude_if=lambda v: v is None
+    )
     cache_read_input_tokens: int | None = None
 
 
@@ -311,6 +315,7 @@ class AnthropicMessagesRequest(BaseModel):
             "Ignored when `mm_payload` is set."
         ),
     )
+    cache_control: KimiMessageCacheControl | None = None
     cache_salt: str | None = Field(
         default=None,
         min_length=1,

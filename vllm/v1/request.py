@@ -240,6 +240,10 @@ class Request:
         # Prompt block hashes precomputed by the frontend; the hasher continues
         # from the first block they don't cover. Hidden from the cyclic GC: it
         # only holds bytes, one per block.
+        if getattr(sampling_params, "kimi_cache_ttl_ms", None):
+            # Frontend-supplied hashes may have been generated before the
+            # authenticated scope and retention tier were attached.
+            block_hashes = None
         self.block_hashes: list[BlockHash] = gc_untrack(block_hashes or [])
         # Store the block hasher without binding self to avoid creating a
         # reference cycle (Request -> partial -> Request) that prevents
