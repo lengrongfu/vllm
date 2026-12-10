@@ -1165,9 +1165,9 @@ class Scheduler(SchedulerInterface):
                         if self.aux_output_connector is not None
                         else None
                     )
-                    if getattr(request.sampling_params, "kimi_cache_ttl_ms", None):
+                    if getattr(request.sampling_params, "cache_ttl_ms", None):
                         assert self.connector is not None
-                        authorized = self.connector.kimi_admit(request)
+                        authorized = self.connector.admit_cache_prefix(request)
                         max_cache_hit_length = (
                             authorized
                             if max_cache_hit_length is None
@@ -1307,7 +1307,7 @@ class Scheduler(SchedulerInterface):
                     # Track first scheduled prefill, not post-preemption repeat prefills
                     if request.prefill_stats and (
                         request.num_preemptions <= 0
-                        or getattr(request.sampling_params, "kimi_cache_ttl_ms", None)
+                        or getattr(request.sampling_params, "cache_ttl_ms", None)
                     ):
                         assert num_computed_tokens <= request.num_prompt_tokens
                         request.prefill_stats.set(
@@ -2629,17 +2629,17 @@ class Scheduler(SchedulerInterface):
                         self.kv_cache_manager.estimate_cached_tokens(request)
                     )
                     params = request.sampling_params
-                    if params is not None and params.kimi_cache_writer:
+                    if params is not None and params.cache_writer:
                         assert self.connector is not None
-                        self.connector.kimi_control(
+                        self.connector.cache_retention_control(
                             "used",
-                            params.kimi_cache_writer,
+                            params.cache_writer,
                             read=prefill_stats.num_cached_tokens,
                         )
                         logger.info(
-                            "Kimi cache prefill %s ttl_ms=%d local=%d external=%d",
+                            "Cache retention prefill %s ttl_ms=%d local=%d external=%d",
                             request.request_id,
-                            params.kimi_cache_ttl_ms,
+                            params.cache_ttl_ms,
                             prefill_stats.num_local_cached_tokens,
                             prefill_stats.num_external_cached_tokens,
                         )
@@ -4014,7 +4014,7 @@ class Scheduler(SchedulerInterface):
                 # Truncate the computed tokens at the first failed block
                 request.num_computed_tokens = idx * self.block_size
                 if (
-                    getattr(request.sampling_params, "kimi_cache_ttl_ms", None)
+                    getattr(request.sampling_params, "cache_ttl_ms", None)
                     and request.prefill_stats
                 ):
                     stats = request.prefill_stats

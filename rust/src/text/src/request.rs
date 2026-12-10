@@ -11,7 +11,7 @@ use vllm_engine_core_client::protocol::kv_hints::KvHintsEnvelope;
 use vllm_engine_core_client::protocol::lora::LoraRequest;
 use vllm_engine_core_client::protocol::multimodal::MmFeatures;
 use vllm_engine_core_client::protocol::request::ReasoningParserKwargs;
-use vllm_engine_core_client::protocol::sampling::{KimiRetention, RepetitionDetectionParams};
+use vllm_engine_core_client::protocol::sampling::{CacheRetention, RepetitionDetectionParams};
 use vllm_engine_core_client::protocol::structured_outputs::StructuredOutputsParams;
 
 use crate::error::{Error, Result};
@@ -164,7 +164,7 @@ pub struct SamplingParams {
     pub stream_interval: Option<NonZeroU32>,
     /// Retention requested by the trusted frontend for this prefill.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub kimi_retention: Option<KimiRetention>,
+    pub cache_retention: Option<CacheRetention>,
 }
 
 #[allow(clippy::derivable_impls)] // more explicit
@@ -200,7 +200,7 @@ impl Default for SamplingParams {
             routed_experts_prompt_start: None,
             vllm_xargs: None,
             stream_interval: None,
-            kimi_retention: None,
+            cache_retention: None,
         }
     }
 }

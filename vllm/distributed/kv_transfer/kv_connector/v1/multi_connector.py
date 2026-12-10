@@ -230,17 +230,17 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         # Propagated from scheduler to worker side via the connector metadata.
         self._extra_async_saves: dict[str, int] = {}
 
-    def kimi_admit(self, request):
+    def admit_cache_prefix(self, request):
         if len(self._ttl_providers) != 1:
             raise ValueError(
                 "Explicit cache TTL requires exactly one retention provider"
             )
-        return self._ttl_providers[0].kimi_admit(request)
+        return self._ttl_providers[0].admit_cache_prefix(request)
 
-    def kimi_control(self, op, writer, **kwargs):
+    def cache_retention_control(self, op, writer, **kwargs):
         if len(self._ttl_providers) != 1:
             return None
-        return self._ttl_providers[0].kimi_control(op, writer, **kwargs)
+        return self._ttl_providers[0].cache_retention_control(op, writer, **kwargs)
 
     @property
     def sub_connectors(self) -> list[KVConnectorBase_V1]:
@@ -548,7 +548,7 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         num_computed_tokens: int,
     ) -> tuple[int | None, bool]:
         to_return = (0, False)
-        explicit = getattr(request.sampling_params, "kimi_cache_ttl_ms", None)
+        explicit = getattr(request.sampling_params, "cache_ttl_ms", None)
         for i, c in enumerate(self._connectors):
             if explicit and c is not self._ttl_providers[0]:
                 continue

@@ -168,7 +168,7 @@ class InputProcessor:
         """
         watermarking: bool | None = None
         if isinstance(params, SamplingParams):
-            if params.kimi_cache_ttl_ms is not None:
+            if params.cache_ttl_ms is not None:
                 kv = self.vllm_config.kv_transfer_config
                 from vllm.distributed.kv_transfer.kv_connector.factory import (
                     KVConnectorFactory,
@@ -183,10 +183,7 @@ class InputProcessor:
                     raise VLLMValidationError(
                         "Explicit cache TTL requires exactly one retention provider"
                     )
-                if (
-                    params.kimi_cache_ttl_ms not in (300000, 3600000)
-                    or not params.kimi_cache_writer
-                ):
+                if not 0 < params.cache_ttl_ms <= 1 << 52 or not params.cache_writer:
                     raise VLLMValidationError(
                         "Invalid explicit cache retention metadata"
                     )

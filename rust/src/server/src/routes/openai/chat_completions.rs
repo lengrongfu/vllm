@@ -89,7 +89,7 @@ pub async fn chat_completions(
             prepared.chat_request.cache_salt = Some(salt);
         }
 
-        prepared.chat_request.sampling_params.kimi_retention = plan.sampling(&state).await?;
+        prepared.chat_request.sampling_params.cache_retention = plan.sampling(&state).await?;
     }
     validate_n_limit(prepared.n.get(), state.api_server_options.max_n_sequences)?;
     validate_max_output_tokens(

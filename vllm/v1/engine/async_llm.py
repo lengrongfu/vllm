@@ -414,14 +414,14 @@ class AsyncLLM(EngineClient):
         if self.logger_manager is not None:
             self.logger_manager.record_admission_rejection(reason)
 
-    async def get_kimi_cache_receipt(self, writer: str) -> tuple[int, int]:
+    async def get_cache_receipt(self, writer: str) -> tuple[int, int]:
         call = self.engine_core.call_utility_all_async
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 10.0
         delay = 0.025
         try:
             while True:
-                rows = await call("kimi_cache_receipt", writer)
+                rows = await call("cache_receipt", writer)
                 receipts = [r for r in rows if r is not None]
                 if len(receipts) != 1 or "error" in receipts[0]:
                     raise RuntimeError("Redhare could not confirm the cache receipt")
@@ -439,7 +439,7 @@ class AsyncLLM(EngineClient):
                 await asyncio.sleep(delay)
                 delay = min(0.4, 2 * delay)
         finally:
-            await call("kimi_cache_receipt", writer, True)
+            await call("cache_receipt", writer, True)
 
     async def get_supported_tasks(self) -> tuple[SupportedTask, ...]:
         if not hasattr(self, "_supported_tasks"):

@@ -1,24 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use axum::http::HeaderMap;
 use axum::response::Response;
-use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use openssl::{hash::MessageDigest, memcmp, pkey::PKey, sign::Signer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::{sleep, timeout};
 use uuid::Uuid;
-use vllm_engine_core_client::protocol::sampling::KimiRetention;
+use vllm_engine_core_client::protocol::sampling::CacheRetention;
 
 use super::types::ChatCompletionRequest;
+use crate::cache_receipt::{
+    HANDOFF, Handoff, SIGNING_DOMAIN, WireReceipt, encode, now, receipt_key, verify,
+};
 use crate::error::{ApiError, invalid_request, server_error};
 use crate::routes::openai::utils::types::{PromptTokenUsageInfo, Usage};
 use crate::state::AppState;
 
-const HANDOFF: &str = "kimi_cache_receipt_v1";
+const LEGACY_HANDOFF: &str = "kimi_cache_receipt_v1";
+const LEGACY_SIGNING_DOMAIN: &str = "kimi-pd-receipt-v1";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum Tier {
@@ -81,33 +83,14 @@ impl Receipt {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct Handoff {
-    receipt: Receipt,
-    issued: u64,
-    mac: String,
-}
-
-fn now() -> Result<u64, ApiError> {
-    Ok(SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| server_error!("Invalid clock"))?
-        .as_secs())
-}
-
-fn sign(binding: &str, receipt: Receipt, issued: u64) -> Result<Vec<u8>, ApiError> {
-    let key = std::env::var("KIMI_CACHE_RECEIPT_KEY")
-        .map_err(|_| ApiError::service_unavailable("Cache receipt key is unavailable"))?;
-    if key.len() < 32 {
-        return Err(server_error!("Invalid cache receipt key"));
+impl From<Receipt> for WireReceipt {
+    fn from(receipt: Receipt) -> Self {
+        Self {
+            read: receipt.read,
+            write: receipt.write,
+            ttl_ms: receipt.tier.millis(),
+        }
     }
-    let message = serde_json::to_vec(&("kimi-pd-receipt-v1", binding, receipt, issued))
-        .map_err(|_| server_error!("Cannot serialize cache receipt"))?;
-    let signed = || -> Result<Vec<u8>, openssl::error::ErrorStack> {
-        let pkey = PKey::hmac(key.as_bytes())?;
-        Signer::new(MessageDigest::sha256(), &pkey)?.sign_oneshot_to_vec(&message)
-    };
-    signed().map_err(|_| server_error!("Cannot authenticate cache receipt"))
 }
 
 pub struct Retention {
@@ -124,6 +107,15 @@ impl Retention {
         body: &mut ChatCompletionRequest,
         headers: &HeaderMap,
         request_id: &str,
+    ) -> Result<Option<Self>, ApiError> {
+        Self::parse_with_key(body, headers, request_id, receipt_key)
+    }
+
+    fn parse_with_key(
+        body: &mut ChatCompletionRequest,
+        headers: &HeaderMap,
+        request_id: &str,
+        key: impl FnOnce() -> Result<String, ApiError>,
     ) -> Result<Option<Self>, ApiError> {
         let Some(tier) = body.prompt_cache_options.as_ref().and_then(|o| o.ttl) else {
             return Ok(None);
@@ -154,23 +146,30 @@ impl Retention {
         let consumer =
             kv.as_ref().and_then(|k| k.get("do_remote_prefill")).and_then(Value::as_bool)
                 == Some(true);
-        let handoff = kv.and_then(|k| k.remove(HANDOFF));
-        let incoming = match (consumer, handoff) {
-            (true, Some(v)) => {
+        let (handoff, legacy) =
+            kv.map(|k| (k.remove(HANDOFF), k.remove(LEGACY_HANDOFF))).unwrap_or_default();
+        let legacy_format = legacy.is_some();
+        let incoming = match (consumer, handoff, legacy) {
+            (true, Some(v), None) | (true, None, Some(v)) => {
                 let invalid = || invalid_request!("Invalid prefill cache receipt");
-                let h: Handoff = serde_json::from_value(v).map_err(|_| invalid())?;
-                let valid = sign(&binding, h.receipt, h.issued)?;
-                let mac = URL_SAFE_NO_PAD.decode(h.mac).map_err(|_| invalid())?;
-                if h.receipt.tier != tier
-                    || now()?.abs_diff(h.issued) > 120
-                    || mac.len() != valid.len()
-                    || !memcmp::eq(&valid, &mac)
-                {
+                let key = key()?;
+                let receipt: WireReceipt = if legacy_format {
+                    let old: Handoff<Receipt> = serde_json::from_value(v).map_err(|_| invalid())?;
+                    verify(old, &key, LEGACY_SIGNING_DOMAIN, &binding, now()?)?.into()
+                } else {
+                    let new = serde_json::from_value(v).map_err(|_| invalid())?;
+                    verify(new, &key, SIGNING_DOMAIN, &binding, now()?)?
+                };
+                if receipt.ttl_ms != tier.millis() {
                     return Err(invalid());
                 }
-                Some(h.receipt)
+                Some(Receipt {
+                    read: receipt.read,
+                    write: receipt.write,
+                    tier,
+                })
             }
-            (false, None) => None,
+            (false, None, None) => None,
             _ => {
                 return Err(invalid_request!(
                     "Missing or unexpected prefill cache receipt"
@@ -188,10 +187,10 @@ impl Retention {
     }
 
     pub fn decode_cache_salt(&self) -> Option<String> {
-        self.incoming.map(|_| format!("kimi-pd-decode-v1:{}", self.writer))
+        self.incoming.map(|_| format!("pd-decode-v1:{}", self.writer))
     }
 
-    pub async fn sampling(&self, state: &AppState) -> Result<Option<KimiRetention>, ApiError> {
+    pub async fn sampling(&self, state: &AppState) -> Result<Option<CacheRetention>, ApiError> {
         if self.incoming.is_some() {
             return Ok(None);
         }
@@ -202,7 +201,7 @@ impl Retention {
         }
         let supported = state
             .engine_core_client()
-            .call_utility_consensus::<bool, _>("supports_kimi_cache_ttl", ())
+            .call_utility_consensus::<bool, _>("supports_cache_ttl", ())
             .await
             .map_err(|_| ApiError::service_unavailable("Cannot query cache retention provider"))?;
         if !supported {
@@ -210,7 +209,7 @@ impl Retention {
                 "Explicit cache TTL requires exactly one prefill retention provider"
             ));
         }
-        Ok(Some(KimiRetention {
+        Ok(Some(CacheRetention {
             ttl_ms: self.tier.millis(),
             writer: self.writer.clone(),
             scope: self.scope.clone(),
@@ -226,7 +225,7 @@ impl Retention {
             let mut delay = Duration::from_millis(25);
             loop {
                 let rows: Vec<Option<Value>> = client
-                    .call_utility("kimi_cache_receipt", (&self.writer,))
+                    .call_utility("cache_receipt", (&self.writer,))
                     .await
                     .map_err(|_| ApiError::service_unavailable("Cache receipt lookup failed"))?;
                 let mut reported = rows.into_iter().flatten();
@@ -256,7 +255,7 @@ impl Retention {
         };
         let result = timeout(Duration::from_secs(10), poll).await;
         let _ = client
-            .call_utility::<Option<Value>, _>("kimi_cache_receipt", (&self.writer, true))
+            .call_utility::<Option<Value>, _>("cache_receipt", (&self.writer, true))
             .await;
         result.map_err(|_| {
             ApiError::service_unavailable("Timed out confirming retained cache tokens")
@@ -269,15 +268,15 @@ impl Retention {
                 .as_mut()
                 .and_then(Value::as_object_mut)
                 .ok_or_else(|| server_error!("Missing NIXL handoff"))?;
-            let issued = now()?;
-            let mac = URL_SAFE_NO_PAD.encode(sign(&self.binding, receipt, issued)?);
             transfer.insert(
                 HANDOFF.into(),
-                json!(Handoff {
-                    receipt,
-                    issued,
-                    mac
-                }),
+                encode(
+                    &receipt_key()?,
+                    SIGNING_DOMAIN,
+                    &self.binding,
+                    WireReceipt::from(receipt),
+                    now()?,
+                )?,
             );
         }
         Ok(())
@@ -317,6 +316,53 @@ mod tests {
         let mut body = chat(json!({"prompt_cache_options":{"ttl":"5m"},
             "kv_transfer_params":{"do_remote_prefill":true}}));
         assert!(Retention::parse(&mut body, &HeaderMap::new(), "a").is_err());
+    }
+
+    #[test]
+    fn decode_accepts_generic_and_legacy_signed_receipts() {
+        let key = "test-secret-for-prefill-and-decode-only";
+        let options = json!({"prompt_cache_options":{"ttl":"5m"}});
+        let producer = Retention::parse(&mut chat(options.clone()), &HeaderMap::new(), "id")
+            .unwrap()
+            .unwrap();
+        let receipt = Receipt {
+            read: 13,
+            write: 21,
+            tier: Tier::FiveMinutes,
+        };
+        let issued = now().unwrap();
+        let new_value = encode(
+            key,
+            SIGNING_DOMAIN,
+            &producer.binding,
+            WireReceipt::from(receipt),
+            issued,
+        )
+        .unwrap();
+        let old_value = encode(
+            key,
+            LEGACY_SIGNING_DOMAIN,
+            &producer.binding,
+            receipt,
+            issued,
+        )
+        .unwrap();
+        let check = |fields: Value| {
+            let mut body = chat(options.clone());
+            let mut kv = json!({"do_remote_prefill":true});
+            kv.as_object_mut().unwrap().extend(fields.as_object().unwrap().clone());
+            body.kv_transfer_params = serde_json::from_value(kv).unwrap();
+            Retention::parse_with_key(&mut body, &HeaderMap::new(), "id", || Ok(key.into()))
+                .map(|plan| plan.unwrap().incoming.unwrap())
+        };
+        for (name, value) in [(HANDOFF, &new_value), (LEGACY_HANDOFF, &old_value)] {
+            let decoded = check(json!({(name):value})).unwrap();
+            assert_eq!((decoded.read, decoded.write), (13, 21));
+        }
+        assert!(check(json!({(HANDOFF):new_value,(LEGACY_HANDOFF):old_value})).is_err());
+        let mut altered = new_value;
+        altered["receipt"]["write"] = json!(22);
+        assert!(check(json!({(HANDOFF):altered})).is_err());
     }
 
     #[test]

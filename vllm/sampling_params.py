@@ -268,7 +268,7 @@ def _get_llg_tokenizer(tokenizer: TokenizerLike) -> Any:
     return tokenizer.llg_tokenizer if is_mistral_tokenizer(tokenizer) else None
 
 
-class KimiRetention(PydanticMsgspecMixin, msgspec.Struct):
+class CacheRetention(PydanticMsgspecMixin, msgspec.Struct):
     ttl_ms: int
     writer: str
     scope: str
@@ -462,10 +462,10 @@ class SamplingParams(
     token IDs during decoding instead of sampling randomly. Real logprobs are
     still computed. Conflict checking is performed at the engine level."""
 
-    kimi_cache_ttl_ms: int | None = None
-    kimi_retention: KimiRetention | None = None
-    kimi_cache_writer: str | None = None
-    kimi_cache_scope: str | None = None
+    cache_ttl_ms: int | None = None
+    cache_retention: CacheRetention | None = None
+    cache_writer: str | None = None
+    cache_scope: str | None = None
 
     @staticmethod
     def from_optional(
@@ -506,7 +506,7 @@ class SamplingParams(
         routed_experts_prompt_start: int = 0,
         # Debugging / RL-specific parameters.
         trace_decode_token_ids: list[int] | None = None,
-        kimi_cache_ttl_ms: int | None = None,
+        cache_ttl_ms: int | None = None,
     ) -> "SamplingParams":
         if logit_bias is not None:
             # Fast path uses a dict comprehension; on failure we iterate once
@@ -570,7 +570,7 @@ class SamplingParams(
             logit_bias=logit_bias,
             allowed_token_ids=allowed_token_ids,
             extra_args=extra_args,
-            kimi_cache_ttl_ms=kimi_cache_ttl_ms,
+            cache_ttl_ms=cache_ttl_ms,
             skip_clone=skip_clone,
             repetition_detection=repetition_detection,
             routed_experts_prompt_start=routed_experts_prompt_start,
@@ -578,13 +578,13 @@ class SamplingParams(
         )
 
     def __post_init__(self) -> None:
-        if self.kimi_retention is not None:
-            retention = self.kimi_retention
-            if retention.ttl_ms not in (300_000, 3_600_000) or not retention.writer:
+        if self.cache_retention is not None:
+            retention = self.cache_retention
+            if not 0 < retention.ttl_ms <= 1 << 52 or not retention.writer:
                 raise ValueError("Invalid explicit cache retention metadata")
-            self.kimi_cache_ttl_ms = retention.ttl_ms
-            self.kimi_cache_writer = retention.writer
-            self.kimi_cache_scope = retention.scope
+            self.cache_ttl_ms = retention.ttl_ms
+            self.cache_writer = retention.writer
+            self.cache_scope = retention.scope
         if 0 < self.temperature < _MAX_TEMP:
             logger.warning(
                 "temperature %s is less than %s, which may cause numerical "

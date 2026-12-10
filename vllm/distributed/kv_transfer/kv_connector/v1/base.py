@@ -208,10 +208,10 @@ class KVConnectorBase_V1(ABC):
         """Number of providers that can authorize and account for cache retention."""
         return 0
 
-    def kimi_admit(self, request: "Request") -> int:
+    def admit_cache_prefix(self, request: "Request") -> int:
         raise NotImplementedError("This connector does not support explicit cache TTL")
 
-    def kimi_control(self, op: str, writer: str, **kwargs: Any) -> Any:
+    def cache_retention_control(self, op: str, writer: str, **kwargs: Any) -> Any:
         return None
 
     @classmethod

@@ -55,7 +55,7 @@ impl RepetitionDetectionParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct KimiRetention {
+pub struct CacheRetention {
     pub ttl_ms: u64,
     pub writer: String,
     pub scope: String,
@@ -176,7 +176,7 @@ pub struct EngineCoreSamplingParams {
     pub stream_interval: Option<NonZeroU32>,
     /// Retention requested by the trusted frontend for this prefill.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub kimi_retention: Option<KimiRetention>,
+    pub cache_retention: Option<CacheRetention>,
 }
 
 impl EngineCoreSamplingParams {
@@ -212,7 +212,7 @@ impl EngineCoreSamplingParams {
             extra_args: None,
             routed_experts_prompt_start: 0,
             stream_interval: None,
-            kimi_retention: None,
+            cache_retention: None,
         }
     }
 }

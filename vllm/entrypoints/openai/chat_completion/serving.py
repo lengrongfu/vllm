@@ -427,16 +427,16 @@ class OpenAIServingChat(GenerateBaseServing):
                     data_parallel_rank=data_parallel_rank,
                 )
             else:
-                if sampling_params.kimi_cache_ttl_ms:
+                if sampling_params.cache_ttl_ms:
                     writer = uuid.uuid4().hex
-                    sampling_params.kimi_cache_writer = writer
+                    sampling_params.cache_writer = writer
                     if raw_request is not None:
                         scope = getattr(raw_request.state, "organization_id", None)
                         if scope is None:
                             scope = raw_request.headers.get(
                                 "authorization"
                             ) or raw_request.headers.get("x-api-key", "")
-                        sampling_params.kimi_cache_scope = hashlib.sha256(
+                        sampling_params.cache_scope = hashlib.sha256(
                             str(scope).encode()
                         ).hexdigest()
                 generator = self.engine_client.generate(
@@ -458,17 +458,14 @@ class OpenAIServingChat(GenerateBaseServing):
         assert len(generators) == 1
         (result_generator,) = generators
 
-        if (
-            isinstance(sampling_params, SamplingParams)
-            and sampling_params.kimi_cache_writer
-        ):
+        if isinstance(sampling_params, SamplingParams) and sampling_params.cache_writer:
             source = result_generator
-            writer = sampling_params.kimi_cache_writer
+            writer = sampling_params.cache_writer
             try:
                 first = await anext(source)
                 if any(o.finish_reason == "error" for o in first.outputs):
                     raise RuntimeError("Cache request failed before prefill completed")
-                read, written = await self.engine_client.get_kimi_cache_receipt(writer)
+                read, written = await self.engine_client.get_cache_receipt(writer)
             except BaseException as exc:
                 await source.aclose()
                 if not isinstance(exc, (RuntimeError, StopAsyncIteration)):
@@ -480,7 +477,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 )
             five, hour = (
                 (written, 0)
-                if sampling_params.kimi_cache_ttl_ms == 300_000
+                if sampling_params.cache_ttl_ms == 300_000
                 else (0, written)
             )
             request._kimi_cache_receipt = (read, five, hour)

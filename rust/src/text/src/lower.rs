@@ -170,7 +170,7 @@ pub fn lower_sampling_params(
         routed_experts_prompt_start,
         vllm_xargs,
         stream_interval,
-        kimi_retention,
+        cache_retention,
     } = sampling_params;
 
     validate_logprobs(
@@ -286,7 +286,7 @@ pub fn lower_sampling_params(
         extra_args: vllm_xargs,
         routed_experts_prompt_start,
         stream_interval,
-        kimi_retention,
+        cache_retention,
     };
     validate_resolved_sampling_params(&params)?;
     validate_vocab_range(&params, &sampling_limits, raw_bad_words_count)?;
@@ -885,7 +885,7 @@ mod tests {
                 extra_args: None,
                 routed_experts_prompt_start: 0,
                 stream_interval: None,
-                kimi_retention: None,
+                cache_retention: None,
             }
         "#]]
         .assert_debug_eq(&params);
@@ -941,7 +941,7 @@ mod tests {
                 extra_args: None,
                 routed_experts_prompt_start: 0,
                 stream_interval: None,
-                kimi_retention: None,
+                cache_retention: None,
             }
         "#]]
         .assert_debug_eq(&params);
@@ -1137,7 +1137,7 @@ mod tests {
                 extra_args: None,
                 routed_experts_prompt_start: 0,
                 stream_interval: None,
-                kimi_retention: None,
+                cache_retention: None,
             }
         "#]]
         .assert_debug_eq(&params);
@@ -1214,7 +1214,7 @@ mod tests {
                 extra_args: None,
                 routed_experts_prompt_start: 0,
                 stream_interval: None,
-                kimi_retention: None,
+                cache_retention: None,
             }
         "#]]
         .assert_debug_eq(&params);
@@ -1286,7 +1286,7 @@ mod tests {
                 extra_args: None,
                 routed_experts_prompt_start: 0,
                 stream_interval: None,
-                kimi_retention: None,
+                cache_retention: None,
             }
         "#]]
         .assert_debug_eq(&params);
@@ -1840,7 +1840,7 @@ mod tests {
                 extra_args: None,
                 routed_experts_prompt_start: 0,
                 stream_interval: None,
-                kimi_retention: None,
+                cache_retention: None,
             }
         "#]]
         .assert_debug_eq(&params);

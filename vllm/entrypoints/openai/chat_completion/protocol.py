@@ -816,7 +816,7 @@ class ChatCompletionRequest(OpenAIBaseModel):
         return SamplingParams.from_optional(
             n=self.n,
             **sampling_params,
-            kimi_cache_ttl_ms=ttl_ms,
+            cache_ttl_ms=ttl_ms,
             watermarking=self.watermarking,
             seed=self.seed,
             stop=self.stop,
