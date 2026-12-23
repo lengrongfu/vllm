@@ -317,6 +317,8 @@ class ElasticEPScalingExecutor:
             target_world_group = get_standby_world_group()
             assert target_world_group is not None
             sync_flashinfer_autotune_cache(self.worker.model_runner, target_world_group)
+        if new_dp_size > old_dp_size:
+            self.worker.model_runner.eplb_state.prepare_policy_process()
 
     def _prepare_eplb_communicator(self, eplb_group) -> None:
         assert eplb_group is not None
@@ -619,9 +621,6 @@ class ElasticEPScalingExecutor:
         eplb_state.expert_rearrangement_step = 0
         eplb_state.is_async = is_async_enabled
         # Start the async worker thread if it doesn't exist yet (idempotent).
-        # This is needed for new workers after scale-up: they create EplbState
-        # in setup_eplb_from_mapping() but don't start the thread there because
-        # groups aren't ready yet.
         eplb_state.start_async_loop()
         if get_ep_group().rank == 0:
             logger.info(
@@ -717,6 +716,7 @@ class ElasticEPScalingExecutor:
             self._warm_target_groups(get_dp_group(), get_ep_group())
         if self._can_reuse_fused_moe_kernel():
             sync_flashinfer_autotune_cache(self.worker.model_runner, get_world_group())
+        self.worker.model_runner.eplb_state.prepare_policy_process()
 
     def receive_expert_mapping(self) -> torch.Tensor:
         dp_group = get_dp_group()

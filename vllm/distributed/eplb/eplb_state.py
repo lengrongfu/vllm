@@ -1315,6 +1315,12 @@ class EplbState:
                 is_profile=is_profile,
             )
 
+    def prepare_policy_process(self) -> EplbPolicyProcess | None:
+        """Start the CPU planner without binding a worker to the current groups."""
+        if self.is_async and self.policy_process is None:
+            self.policy_process = EplbPolicyProcess(self.policy)
+        return self.policy_process
+
     def stop_async_loop(self, timeout: float = 5) -> None:
         """Cancel and stop the async worker before releasing model resources."""
         worker = self.async_worker
