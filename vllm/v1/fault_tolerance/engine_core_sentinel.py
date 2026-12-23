@@ -549,12 +549,22 @@ class EngineCoreSentinel:
 
         success = torch.tensor([local_error is None], dtype=torch.int32)
         if self._initial_dp_size > 1:
+            group = cast("DPEngineCoreProc", engine).dp_group
+            steady_timeout = (
+                self.parallel_config.cpu_distributed_timeout
+                or _get_default_timeout(Backend.GLOO)
+            )
             try:
-                dist.all_reduce(
-                    success,
-                    op=dist.ReduceOp.MIN,
-                    group=cast("DPEngineCoreProc", engine).dp_group,
+                # Expert reload can finish at very different times across ranks.
+                # The recovery vote must allow that work to finish before the
+                # steady-state collective timeout is reinstated.
+                set_gloo_backend_timeout(
+                    group, timedelta(seconds=self.engine_recovery_timeout_sec)
                 )
+                try:
+                    dist.all_reduce(success, op=dist.ReduceOp.MIN, group=group)
+                finally:
+                    set_gloo_backend_timeout(group, steady_timeout)
             except Exception:
                 success.zero_()
         if success.item():

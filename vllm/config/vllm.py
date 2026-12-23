@@ -2426,6 +2426,10 @@ class VllmConfig:
         if (
             self.parallel_config.all2all_timeout_seconds is not None
             and self.parallel_config.all2all_backend not in ALL2ALL_TIMEOUT_BACKENDS
+            and not (
+                self.parallel_config.enable_fault_tolerance
+                and self.kernel_config.moe_backend == "deep_gemm_mega_moe"
+            )
         ):
             raise ValueError(
                 "--all2all-timeout-seconds needs an all2all backend with a "

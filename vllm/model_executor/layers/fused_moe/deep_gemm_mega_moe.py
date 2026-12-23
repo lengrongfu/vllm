@@ -426,6 +426,16 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self._kernel_kwargs = activation.kernel_kwargs()
         self._block_m_from_mean_tokens = self._kernel_takes_block_m_hint()
         self.eplb_state = EplbLayerState()
+        self.ft_manager = None
+        self._recovered_expert_ids: dict[int, list[int]] | None = None
+        if vllm_config.parallel_config.enable_fault_tolerance:
+            from vllm.model_executor.layers.fused_moe.all2all_utils import (
+                get_ep_all2all_manager,
+            )
+
+            if not weight_format.sm90:
+                raise ValueError("MegaMoE FT requires an SM90 MegaMoE weight format.")
+            self.ft_manager = get_ep_all2all_manager()
         # Routed weights split over the GPU's locality domains (`localize_weights`)
         self.localized = False
         # Max of w2_input_scale, set after loading.
@@ -691,6 +701,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
+        if self._recovered_expert_ids is not None:
+            return self._recovered_expert_ids.get(expert_id, [])
         physical_ids: list[int] = []
         for p in range(self.experts_start_idx, self.experts_end_idx):
             if p % self.num_logical_experts == expert_id:
@@ -1032,11 +1044,16 @@ class DeepGemmMegaMoEExperts(nn.Module):
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
-        group = get_ep_group().device_group
+        group = self._mega_moe_group()
+        num_experts = (
+            self.num_experts
+            if self.ft_manager is None
+            else group.size() * self.num_local_experts
+        )
         key = (
             id(group),
             torch.accelerator.current_device_index(),
-            self.num_experts,
+            num_experts,
             self.max_num_tokens,
             self.top_k,
             self.hidden_size,
@@ -1047,11 +1064,14 @@ class DeepGemmMegaMoEExperts(nn.Module):
             self.activation.name,
             self.post_expert_norm_eps is not None,
         )
-        symm_buffer = self._symm_buffers.get(key)
+        cache = (
+            self._symm_buffers if self.ft_manager is None else self.ft_manager.buffers
+        )
+        symm_buffer = cache.get(key)
         if symm_buffer is None:
             args = (
                 group,
-                self.num_experts,
+                num_experts,
                 self.max_num_tokens,
                 self.top_k,
                 self.hidden_size,
@@ -1080,7 +1100,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
                     activation=self.activation.name,
                     **kwargs,
                 )
-            self._symm_buffers[key] = symm_buffer
+            if self.ft_manager is None:
+                cache[key] = symm_buffer
+            else:
+                self.ft_manager.register_buffer(key, symm_buffer)
             # DeepGEMM measures the SM locality-domain map that MegaMoE reads through
             # an MPS helper process, which stays alive until released. vLLM
             # localizes no weights, so cache the map and stop the helper now.
@@ -1090,15 +1113,23 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 deep_gemm.destroy_localizer()
         return symm_buffer
 
+    def _mega_moe_group(self):
+        if self.ft_manager is not None and self.ft_manager.group is not None:
+            return self.ft_manager.group
+        return get_ep_group().device_group
+
     def get_block_m(self, num_tokens: int) -> int:
         """BLOCK_M the MegaMoE kernel picks for `num_tokens`: this rank's tokens,
         or the `num_tokens_for_block_m` passed to it."""
         from vllm.utils.deep_gemm import _import_deep_gemm
 
         deep_gemm = _import_deep_gemm()
+        group = self._mega_moe_group()
         args = (
-            get_ep_group().world_size,
-            self.num_experts,
+            group.size(),
+            self.num_experts
+            if self.ft_manager is None
+            else group.size() * self.num_local_experts,
             self.get_symm_buffer().num_max_tokens_per_rank,
             num_tokens,
             self.top_k,
@@ -1164,6 +1195,9 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return extract_layer_index(self.prefix)
 
     def _synchronize_first_launch(self) -> None:
+        if self.ft_manager is not None and self.ft_manager.group is not None:
+            # Fresh symmetric buffers rendezvous over the surviving group.
+            return
         ep_group = get_ep_group()
         key = (id(ep_group.cpu_group), torch.accelerator.current_device_index())
         if key in self._synchronized_ep_groups:
@@ -1181,7 +1215,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
             dp_metadata = get_forward_context().dp_metadata
             if dp_metadata is not None:
                 num_dp_tokens = int(dp_metadata.num_tokens_across_dp_cpu.sum())
-                return cdiv(num_dp_tokens, get_ep_group().world_size)
+                return cdiv(num_dp_tokens, self._mega_moe_group().size())
         # Warmup: every rank runs the same token counts.
         return num_tokens
 
@@ -1331,7 +1365,15 @@ class DeepGemmMegaMoEExperts(nn.Module):
         if self._shared_takes_x_bf16:
             kwargs["x_bf16"] = hidden_states.contiguous()
         kwargs.update(self._post_expert_norm_kwargs())
-        y = torch.empty_like(hidden_states, dtype=torch.bfloat16)
+        if self.ft_manager is not None:
+            self.ft_manager.remap_experts(
+                symm_buffer.topk_idx[:num_tokens], self.num_local_experts
+            )
+            # A safely aborted launch leaves output untouched. Keep downstream
+            # activations well-defined until the existing FT output check runs.
+            y = torch.zeros_like(hidden_states, dtype=torch.bfloat16)
+        else:
+            y = torch.empty_like(hidden_states, dtype=torch.bfloat16)
         getattr(deep_gemm, fmt.kernel)(
             y,
             self.l1_weights,

@@ -239,7 +239,10 @@ def bind_passthrough_all2all_backend(
     `set_platform_defaults` calls idempotent.
     """
     a2a = parallel_config.all2all_backend
-    if moe_backend in FLASHINFER_MOE_EP_BACKENDS:
+    native_ft = (
+        moe_backend == "deep_gemm_mega_moe" and parallel_config.enable_fault_tolerance
+    )
+    if moe_backend in FLASHINFER_MOE_EP_BACKENDS or native_ft:
         if a2a == PASSTHROUGH_ALL2ALL_BACKEND:
             return
         if a2a != "allgather_reducescatter":

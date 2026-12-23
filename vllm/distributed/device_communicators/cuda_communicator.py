@@ -308,11 +308,22 @@ class CudaCommunicator(DeviceCommunicatorBase):
 
                 self.all2all_manager = FlashInferNVLinkOneSidedManager(self.cpu_group)
             elif self.all2all_backend == "passthrough":
-                from .all2all import PassThroughAll2AllManager
+                if (
+                    config is not None
+                    and config.parallel_config.enable_fault_tolerance
+                    and config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+                ):
+                    from .mega_moe_ft import MegaMoEFTManager
 
-                self.all2all_manager = PassThroughAll2AllManager(
-                    self.cpu_group, tcp_store_group
-                )
+                    self.all2all_manager = MegaMoEFTManager(
+                        self.cpu_group, tcp_store_group, self.device
+                    )
+                else:
+                    from .all2all import PassThroughAll2AllManager
+
+                    self.all2all_manager = PassThroughAll2AllManager(
+                        self.cpu_group, tcp_store_group
+                    )
             else:
                 raise ValueError(f"Unknown all2all backend: {self.all2all_backend}")
 

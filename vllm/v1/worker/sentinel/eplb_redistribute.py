@@ -12,8 +12,8 @@ recovery.
 from __future__ import annotations
 
 from collections.abc import Generator
+from heapq import heapify, heappop, heappush
 from inspect import signature
-from itertools import zip_longest
 from typing import TYPE_CHECKING
 
 import torch
@@ -107,35 +107,39 @@ def redistribute_expert_placement(
         for bucket in spare_slots_by_rank.values():
             bucket.sort(reverse=True)
 
-        # Interleave across ranks (round-robin) so reassignments
-        # spread evenly — each rank loads ~equal new weights.
-        interleaved: list[tuple[int, int]] = []
-        for items in zip_longest(
-            *[spare_slots_by_rank[r] for r in sorted(spare_slots_by_rank)]
-        ):
-            for item in items:
-                if item is not None:
-                    interleaved.append(item)
-        slot_iter = iter(interleaved)
+        # Prefer the rank with the fewest successful assignments. A donor
+        # invalidated by another rank must not count toward its load.
+        candidates = {
+            rank: iter(bucket) for rank, bucket in spare_slots_by_rank.items()
+        }
+        rank_load = [(0, rank) for rank in candidates]
+        heapify(rank_load)
 
         for logical_id in missing_logical:
-            while True:
-                candidate = next(slot_iter, None)
-                if candidate is None:
-                    raise RuntimeError(
-                        f"Layer {layer_idx}: no redundant slot for "
-                        f"missing expert {logical_id}. "
-                        f"EPLB redundancy insufficient."
-                    )
-                _, spare_slot = candidate
+            while rank_load:
+                assigned, rank = heappop(rank_load)
+                spare_slot = next(
+                    (
+                        phys_idx
+                        for _, phys_idx in candidates[rank]
+                        if replica_count[layer_p2l[phys_idx]] > 1
+                    ),
+                    None,
+                )
+                if spare_slot is None:
+                    continue
                 prev_logical = layer_p2l[spare_slot]
-                # Re-check: an earlier reuse may have left prev_logical
-                # with a single replica, making this slot no longer spare.
-                if replica_count.get(prev_logical, 0) > 1:
-                    layer_p2l[spare_slot] = logical_id
-                    replica_count[prev_logical] -= 1
-                    reassignments.add((layer_idx, logical_id))
-                    break
+                layer_p2l[spare_slot] = logical_id
+                replica_count[prev_logical] -= 1
+                reassignments.add((layer_idx, logical_id))
+                heappush(rank_load, (assigned + 1, rank))
+                break
+            else:
+                raise RuntimeError(
+                    f"Layer {layer_idx}: no redundant slot for "
+                    f"missing expert {logical_id}. "
+                    f"EPLB redundancy insufficient."
+                )
 
         physical_to_logical_map[layer_idx].copy_(
             torch.tensor(layer_p2l, dtype=physical_to_logical_map.dtype)
@@ -161,6 +165,16 @@ def reload_experts_from_disk(
 
     """
     if not reload_set:
+        return
+
+    from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
+        DeepGemmMegaMoEExperts,
+    )
+
+    if isinstance(model.moe_layers[0], DeepGemmMegaMoEExperts):
+        _reload_mega_moe_experts(
+            model, vllm_config, reload_set, physical_to_logical_map
+        )
         return
 
     from vllm.model_executor.model_loader import get_model_loader
@@ -261,6 +275,83 @@ def reload_experts_from_disk(
     logger.info(
         "[FT] Expert weight reload complete: loaded=%d tensors.",
         len(loaded) if loaded else 0,
+    )
+
+
+def _reload_mega_moe_experts(model, vllm_config, reload_set, placement):
+    """MegaMoE loads checkpoint shards directly into its kernel layout."""
+    import time
+
+    from vllm.model_executor.model_loader import get_model_loader
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+    from vllm.model_executor.model_loader.ep_weight_filter import parse_expert_id
+
+    start = time.monotonic()
+    indices = sorted({i for i, _ in reload_set})
+    mapper = getattr(model, "hf_to_vllm_mapper", None)
+    layers = []
+    targets: dict[str, set[int]] = {}
+    for i in indices:
+        layer = model.moe_layers[i]
+        slots = placement[i, layer.experts_start_idx : layer.experts_end_idx].tolist()
+        local_ids: dict[int, list[int]] = {}
+        for slot, logical in enumerate(slots):
+            local_ids.setdefault(logical, []).append(slot)
+        layer._recovered_expert_ids = local_ids
+        missing = {logical for logical in local_ids if (i, logical) in reload_set}
+        if missing:
+            layers.append(layer)
+            targets[layer.prefix + "."] = missing
+
+    if not targets:
+        logger.info("[FT] MegaMoE expert reload: no local reassigned experts")
+        return
+
+    matched = {prefix: set() for prefix in targets}
+    loader = get_model_loader(vllm_config.load_config)
+    if isinstance(loader, DefaultModelLoader):
+        loader.local_expert_ids = set().union(*targets.values())
+
+    def weights():
+        for name, tensor in loader.get_all_weights(vllm_config.model_config, model):
+            mapped = mapper.map_name(name) if mapper is not None else name
+            if mapped is None:
+                continue
+            for prefix, experts in targets.items():
+                if mapped.startswith(prefix):
+                    expert_id = parse_expert_id(mapped)
+                    if expert_id is None:
+                        # Fused checkpoint tensors contain every expert.
+                        matched[prefix].update(experts)
+                        yield name, tensor
+                    elif expert_id in experts:
+                        matched[prefix].add(expert_id)
+                        yield name, tensor
+                    break
+
+    model.load_weights(weights())
+    torch.accelerator.synchronize()
+    load_seconds = time.monotonic() - start
+    if matched != targets:
+        missing = {
+            prefix: ids - matched[prefix]
+            for prefix, ids in targets.items()
+            if ids != matched[prefix]
+        }
+        raise RuntimeError(f"[FT] Missing MegaMoE checkpoint experts: {missing}")
+    for layer in layers:
+        finalize = getattr(layer, "finalize_block_fp8_weights", None)
+        if finalize is not None and layer.weight_block_size is not None:
+            finalize()
+        layer.process_weights_after_loading()
+    torch.accelerator.synchronize()
+    logger.info(
+        "[FT] MegaMoE expert reload: %.3fs loading, %.3fs finalizing, "
+        "%d layers, %d reassigned experts",
+        load_seconds,
+        time.monotonic() - start - load_seconds,
+        len(layers),
+        sum(len(ids) for ids in targets.values()),
     )
 
 

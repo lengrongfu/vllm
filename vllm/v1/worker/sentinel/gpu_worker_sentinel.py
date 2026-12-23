@@ -95,7 +95,11 @@ class WorkerSentinel:
     def __init__(self, worker: "Worker"):
         self.worker = worker
         all2all_backend = worker.parallel_config.all2all_backend
-        if all2all_backend not in FT_BACKEND_SET:
+        native_mega_moe = (
+            all2all_backend == "passthrough"
+            and worker.vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        )
+        if all2all_backend not in FT_BACKEND_SET and not native_mega_moe:
             raise ValueError(
                 f"Fault tolerance requires an FT-capable all2all backend "
                 f"(one of {sorted(FT_BACKEND_SET)}), but got '{all2all_backend}'."
@@ -189,6 +193,13 @@ class WorkerSentinel:
                 params["dead_dp_ranks"], tp_size, pcp_size
             ):
                 all2all_manager.update_mask(ep_rank, masked=True)
+
+            from vllm.distributed.device_communicators.mega_moe_ft import (
+                MegaMoEFTManager,
+            )
+
+            if isinstance(all2all_manager, MegaMoEFTManager):
+                all2all_manager.reconfigure(store, round_key)
 
             if (
                 self.worker.parallel_config.enable_eplb
