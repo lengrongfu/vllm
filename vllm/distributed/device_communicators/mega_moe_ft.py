@@ -21,7 +21,7 @@ logger = init_logger(__name__)
 
 
 class MegaMoEFTManager(PassThroughAll2AllManager):
-    """Fault recovery for the native SM90 MegaMoE communication workspace."""
+    """Fault recovery for the native MegaMoE communication workspace."""
 
     def __init__(self, cpu_group, tcp_store_group, device):
         super().__init__(cpu_group, tcp_store_group)
@@ -44,8 +44,11 @@ class MegaMoEFTManager(PassThroughAll2AllManager):
             )
         from vllm.platforms import current_platform
 
-        if not current_platform.is_device_capability(90):
-            raise ValueError("MegaMoE FT currently supports SM90 only.")
+        if not (
+            current_platform.is_device_capability(90)
+            or current_platform.is_device_capability_family(100)
+        ):
+            raise ValueError("MegaMoE FT requires SM90 or SM100-family GPUs.")
         self.support_fault_tolerance = True
         self.device = device
         self.timeout = parallel.all2all_timeout_seconds or 30

@@ -171,7 +171,8 @@ def reload_experts_from_disk(
         DeepGemmMegaMoEExperts,
     )
 
-    if isinstance(model.moe_layers[0], DeepGemmMegaMoEExperts):
+    moe_model = model if hasattr(model, "moe_layers") else model.get_language_model()
+    if isinstance(moe_model.moe_layers[0], DeepGemmMegaMoEExperts):
         _reload_mega_moe_experts(
             model, vllm_config, reload_set, physical_to_logical_map
         )
@@ -184,7 +185,7 @@ def reload_experts_from_disk(
     )
     from vllm.model_executor.model_loader.reload.utils import get_layer_tensors
 
-    moe_layers = list(model.moe_layers)
+    moe_layers = list(moe_model.moe_layers)
     prefix_renames = getattr(
         getattr(model, "hf_to_vllm_mapper", None), "orig_to_new_prefix", {}
     )
@@ -291,8 +292,9 @@ def _reload_mega_moe_experts(model, vllm_config, reload_set, placement):
     mapper = getattr(model, "hf_to_vllm_mapper", None)
     layers = []
     targets: dict[str, set[int]] = {}
+    moe_model = model if hasattr(model, "moe_layers") else model.get_language_model()
     for i in indices:
-        layer = model.moe_layers[i]
+        layer = moe_model.moe_layers[i]
         slots = placement[i, layer.experts_start_idx : layer.experts_end_idx].tolist()
         local_ids: dict[int, list[int]] = {}
         for slot, logical in enumerate(slots):

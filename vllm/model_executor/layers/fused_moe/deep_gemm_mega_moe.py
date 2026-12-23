@@ -433,8 +433,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 get_ep_all2all_manager,
             )
 
-            if not weight_format.sm90:
-                raise ValueError("MegaMoE FT requires an SM90 MegaMoE weight format.")
+            if not (weight_format.sm90 or weight_format == MEGA_MOE_MXFP4):
+                raise ValueError("MegaMoE FT requires SM90 or SM100 MXFP4 experts.")
             self.ft_manager = get_ep_all2all_manager()
         # Routed weights split over the GPU's locality domains (`localize_weights`)
         self.localized = False

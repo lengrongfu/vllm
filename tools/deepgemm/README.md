@@ -1,16 +1,20 @@
-# SM90 MegaMoE fault-tolerant scale-down
+# DeepGEMM MegaMoE fault-tolerant scale-down
 
 This integration supports the existing vLLM fault-tolerance API with the
-`deep_gemm_mega_moe` backend on an NVLink-connected SM90 node. It needs a
-DeepGEMM build containing the
+`deep_gemm_mega_moe` backend on an NVLink-connected SM90 or SM100-family node.
+SM100-family FT supports MXFP4 routed experts. It needs a DeepGEMM build
+containing the
 [recoverable entry barrier](https://github.com/lengrongfu/DeepGEMM/commit/495b5729814695526703ed3b2b97482f8614205f).
-This commit targets the DeepGEMM 2.8.1 layout used by the H200 test image
-(base commit `44cba7d28066182852005c59052f035ebc18e211`). To reproduce the
+This integration targets the DeepGEMM 2.8.1 layout used by the H200 and GB300
+test images (base commit `44cba7d28066182852005c59052f035ebc18e211`). To reproduce the
 test with that installed package, copy the package to an isolated directory
 and apply the DeepGEMM commit to the copy:
 
 ```bash
 git -C "$DEEPGEMM_REPO" show --format= 495b5729814695526703ed3b2b97482f8614205f |
+    patch -p2 -d "$DEEPGEMM_PACKAGE"
+# For SM100-family GPUs, also apply:
+git -C "$DEEPGEMM_REPO" show --format= b3ea276e8903f19c4cb0256f60b6d908cdc1f2c4 |
     patch -p2 -d "$DEEPGEMM_PACKAGE"
 ```
 
@@ -64,8 +68,16 @@ unhealthy within 12.085 seconds. The scale-down completed in a further
 27.836 seconds after the fault, with identical generated tokens and token
 logprobs to the baseline. The three expert-reload unit tests also passed.
 
+On four GB300 (SM103) GPUs, both SiTU and SwiGLU FP8/FP4 kernels returned
+recoverably on a missing entry peer, with bit-exact outputs after EP4-to-EP3
+recovery. A four-layer Kimi-K3.1 checkpoint retaining all 896 logical experts
+was also served with 304 redundant experts and a 15-second entry timeout.
+Direct SIGKILL of rank 1 caused all survivors to become unhealthy within
+16.040 seconds. After scale-down the three surviving services generated
+identical tokens and token logprobs over eleven concurrent completion batches.
+
 Current limitations include failures inside dispatch, GEMM or combine,
-late-entry races, physical GPU/NVLink failures, multi-node groups, Blackwell,
-CUDA graph replay, dynamic EPLB and elastic scale-up. Old workspaces remain
+late-entry races, physical GPU/NVLink failures, multi-node groups, SM100 expert
+formats other than MXFP4, CUDA graph replay, dynamic EPLB and elastic scale-up. Old workspaces remain
 referenced for the lifetime of the worker to avoid tearing down failed IPC
 mappings in the recovery path.
