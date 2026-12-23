@@ -38,6 +38,13 @@ keeping the full device topology visible. Example settings for GLM-5.3-Flash
 --all2all-timeout-seconds 10
 ```
 
+On SM100-family GPUs, omitting `--enforce-eager` is also supported when
+the resolved compilation mode and CUDA graph mode are both NONE and
+encoder graph capture is disabled. For the tested Kimi model, use
+`--compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'`. The GB300
+scale-down test in this configuration recovered identical token logprobs
+for eleven concurrent completion batches.
+
 Use `--data-parallel-rank`, `--device-ids` and a distinct HTTP port on each
 external-LB server. The backend automatically selects `passthrough` all2all.
 Send the standard `scale_down` instruction with `removed_dp_ranks` on all

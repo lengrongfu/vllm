@@ -7,6 +7,7 @@ import torch
 import torch.distributed as dist
 
 from vllm.config import get_current_vllm_config
+from vllm.config.compilation import CompilationMode, CUDAGraphMode
 from vllm.distributed.utils import (
     allocate_group_ports,
     fetch_group_ports,
@@ -36,13 +37,24 @@ class MegaMoEFTManager(PassThroughAll2AllManager):
             or parallel.enable_elastic_ep
             or not parallel.enable_eplb
             or parallel.eplb_config.rebalance
-            or not config.model_config.enforce_eager
         ):
             raise ValueError(
                 "MegaMoE FT requires single-node DP+EP (at most eight ranks), "
-                "TP=PP=PCP=1, --enforce-eager, static EPLB and no elastic EP."
+                "TP=PP=PCP=1, static EPLB and no elastic EP."
             )
         from vllm.platforms import current_platform
+
+        compilation = config.compilation_config
+        if not config.model_config.enforce_eager and (
+            not current_platform.is_device_capability_family(100)
+            or compilation.mode != CompilationMode.NONE
+            or compilation.cudagraph_mode != CUDAGraphMode.NONE
+            or compilation.cudagraph_mm_encoder
+        ):
+            raise ValueError(
+                "MegaMoE FT requires --enforce-eager or, on SM100-family GPUs, "
+                "disabled compilation and CUDA graphs."
+            )
 
         if not (
             current_platform.is_device_capability(90)
