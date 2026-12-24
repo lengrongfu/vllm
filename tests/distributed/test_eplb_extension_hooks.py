@@ -590,6 +590,27 @@ def test_ft_reset_skips_subsequent_model_planning_and_retired_group(
     assert target.pending_result is None
 
 
+@pytest.mark.parametrize("commit", [False, True])
+def test_prepared_policy_lifecycle(cpu_group, commit):
+    """Prepare owns only the planner. Commit must reuse it and abort must reap it."""
+    state = _State(device=current_platform.device_type)
+    assert state.prepare_policy_process() is None
+    state.is_async = True
+    process = state.prepare_policy_process()
+    assert process is not None
+    try:
+        assert state.async_worker is None
+        assert state.prepare_policy_process() is process
+        if commit:
+            state.start_async_loop()
+            assert state.policy_process is process
+            assert process._process.poll() is None
+    finally:
+        state.stop_async_loop()
+    assert state.policy_process is None
+    assert process._process.poll() is not None
+
+
 def _wait_for(condition) -> None:
     """Turn a hang of the async worker into a failure."""
     deadline = time.monotonic() + 60
