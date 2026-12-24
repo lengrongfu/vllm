@@ -29,6 +29,26 @@ def test_ft_scale_up_only_fills_inactive_expert_slots(joining):
         assert layer.flatten().bincount().tolist() == [2, 2, 2, 2]
 
 
+def test_ft_scale_up_keeps_reassigned_experts_and_restores_checkpoint_slots():
+    current = torch.tensor([[3, 2, -1, -1, 0, 1]])
+    original = torch.tensor([[0, 1, 2, 3, 0, 1]])
+    restored = build_ft_scale_up_mapping(current, [0, 2], 3, 4, checkpoint=original)
+    assert restored.tolist() == [[3, 2, 2, 3, 0, 1]]
+    assert current.tolist() == [[3, 2, -1, -1, 0, 1]]
+
+
+@pytest.mark.parametrize("ids", [[1], [-1, 1], [0, 2]])
+def test_ft_scale_up_rejects_invalid_checkpoint_slots(ids):
+    with pytest.raises(ValueError):
+        build_ft_scale_up_mapping(
+            torch.tensor([[0, 1, -1, -1]]),
+            [0],
+            2,
+            2,
+            checkpoint=torch.tensor([[0, 1, *ids]]),
+        )
+
+
 @pytest.mark.parametrize("slots", [[0, 1, 0, -1], [0, 0, -1, -1], [0, -1, -1, -1]])
 def test_ft_scale_up_rejects_inconsistent_placement(slots):
     with pytest.raises(ValueError):

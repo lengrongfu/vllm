@@ -748,6 +748,15 @@ class ExternalElasticEPScaleCoordinator:
             f"different from cur_data_parallel_size {cur_data_parallel_size}"
         )
         scale_up = new_data_parallel_size > cur_data_parallel_size
+        mega = (
+            parallel_config.enable_fault_tolerance
+            and self.client.vllm_config.kernel_config.moe_backend
+            == "deep_gemm_mega_moe"
+        )
+        if mega and not (
+            cur_data_parallel_size < new_data_parallel_size == original_size
+        ):
+            raise ValueError("MegaMoE can only restore the original fixed slots.")
         if cur_data_parallel_size < original_size:
             if not scale_up:
                 raise ValueError(
@@ -758,7 +767,7 @@ class ExternalElasticEPScaleCoordinator:
                 raise ValueError(
                     f"Restore at least {original_size} DP ranks after a fault."
                 )
-            if parallel_config.all2all_backend != "nixl_ep":
+            if not mega and parallel_config.all2all_backend != "nixl_ep":
                 raise ValueError("Scale-up after fault recovery requires nixl_ep.")
         if new_data_parallel_size > parallel_config.elastic_ep_max_dp_size:
             raise ValueError(

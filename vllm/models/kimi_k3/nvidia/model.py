@@ -1679,7 +1679,16 @@ class KimiLinearForCausalLM(
                 "--enable-eplb has no effect on Kimi K3 without MegaMoE layers "
                 "(--moe-backend deep_gemm_mega_moe)."
             )
-        if example is not None and parallel_config.enable_elastic_ep:
+        if (
+            example is not None
+            and parallel_config.enable_elastic_ep
+            and not (
+                parallel_config.enable_fault_tolerance
+                and parallel_config.elastic_ep_max_dp_size
+                == parallel_config.data_parallel_size
+                and vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+            )
+        ):
             raise NotImplementedError(
                 "Kimi K3 MegaMoE does not support elastic EP: a MegaMoE layer sizes "
                 "its expert slots and symmetric buffer once, at construction."

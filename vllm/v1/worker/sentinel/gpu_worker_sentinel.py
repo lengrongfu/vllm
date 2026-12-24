@@ -172,7 +172,12 @@ class WorkerSentinel:
         self._clean_worker_state()
         reset_eplb_async_state(self.worker.model_runner.eplb_state)
         if self.worker.parallel_config.data_parallel_size > 1:
-            get_ep_all2all_manager().clean_buffers()
+            from vllm.distributed.device_communicators.mega_moe_ft import (
+                MegaMoEFTManager,
+            )
+
+            all2all_manager = get_ep_all2all_manager()
+            all2all_manager.clean_buffers()
             world_size = self.worker.parallel_config.world_size
             dp_index = self.worker.rank % world_size
             _reinit_cpu_group(
@@ -188,18 +193,13 @@ class WorkerSentinel:
             # clean_buffers wiped the mask; replay masks for the cumulative dead set.
             tp_size = self.worker.parallel_config.tensor_parallel_size
             pcp_size = self.worker.parallel_config.prefill_context_parallel_size
-            all2all_manager = get_ep_all2all_manager()
             for ep_rank in compute_dead_ep_ranks(
                 params["dead_dp_ranks"], tp_size, pcp_size
             ):
                 all2all_manager.update_mask(ep_rank, masked=True)
 
-            from vllm.distributed.device_communicators.mega_moe_ft import (
-                MegaMoEFTManager,
-            )
-
             if isinstance(all2all_manager, MegaMoEFTManager):
-                all2all_manager.reconfigure(store, round_key)
+                all2all_manager.reconfigure(store, round_key, get_dp_group().cpu_group)
 
             if (
                 self.worker.parallel_config.enable_eplb
@@ -354,6 +354,9 @@ class WorkerSentinel:
         eplb_model_state = self._eplb_model_state()
 
         p2l = eplb_model_state.physical_to_logical_map
+        mega = self.worker.vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        if mega:
+            p2l = p2l.to("cpu", copy=True)
         num_logical = eplb_model_state.logical_replica_count.shape[1]
         ep_world_size = get_ep_group().world_size
         num_local_experts = p2l.shape[1] // ep_world_size
@@ -362,10 +365,8 @@ class WorkerSentinel:
         reassignments = redistribute_expert_placement(
             p2l, num_logical, num_local_experts
         )
-        # p2l was updated in place; the commit derives l2p/lrc from it.
-        eplb_model_state._commit_eplb_maps(p2l.cpu())
-        # Preserve physical expert IDs: slot ownership is unchanged by EPLB;
-        # only the logical expert stored in each surviving slot changes.
+        if not mega:
+            eplb_model_state._commit_eplb_maps(p2l.cpu())
 
         if reassignments:
             reload_experts_from_disk(
@@ -374,6 +375,10 @@ class WorkerSentinel:
                 reassignments,
                 p2l,
             )
+
+        if mega:
+            eplb_model_state._commit_eplb_maps(p2l)
+            torch.accelerator.synchronize()
 
         logger.info(
             "[FT] Expert redistribution: num_logical=%d, "

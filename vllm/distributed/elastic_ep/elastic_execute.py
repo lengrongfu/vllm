@@ -152,7 +152,16 @@ class ElasticEPScalingExecutor:
             raise RuntimeError("Worker has been garbage collected")
         return worker
 
+    def _fixed_mega_moe(self) -> bool:
+        config = self.worker.vllm_config
+        return (
+            config.parallel_config.enable_fault_tolerance
+            and config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        )
+
     def _can_reuse_fused_moe_kernel(self) -> bool:
+        if self._fixed_mega_moe():
+            return True
         return can_reuse_fused_moe_kernel(
             self.worker.vllm_config.parallel_config,
         )
@@ -221,7 +230,7 @@ class ElasticEPScalingExecutor:
             master_ip=reconfig_request.new_data_parallel_master_ip,
             coord_store_port=reconfig_request.coord_store_port,
             use_all2all=use_all2all,
-            enable_eplb=parallel_config.enable_eplb,
+            enable_eplb=parallel_config.enable_eplb and not self._fixed_mega_moe(),
         )
 
     @contextmanager
@@ -322,7 +331,7 @@ class ElasticEPScalingExecutor:
         load_config = self.worker.vllm_config.load_config
         load_format = load_config.load_format
         try:
-            self.worker.load_model(load_dummy_weights=True)
+            self.worker.load_model(load_dummy_weights=not self._fixed_mega_moe())
         finally:
             # Later FT expert reloads must use the original checkpoint loader.
             load_config.load_format = load_format
@@ -340,6 +349,11 @@ class ElasticEPScalingExecutor:
         standby_ep_group = get_standby_ep_group()
         assert standby_ep_group is not None
         all2all_manager = get_ep_all2all_manager(standby_ep_group)
+        if self._fixed_mega_moe():
+            if not old_dp_size < new_dp_size == active_dp_group.world_size:
+                raise ValueError("Expected restoration of fixed MegaMoE slots")
+            self._stage_mega_moe(get_standby_dp_group(), active_dp_group.dead_dp_ranks)
+            return
         all2all_manager.stage_ep_size()
         if not self._can_reuse_fused_moe_kernel():
             self.stage_standby_moe_quant_methods(all2all_manager)
@@ -721,7 +735,62 @@ class ElasticEPScalingExecutor:
                 "scheduled" if run_async else "completed",
             )
 
+    @torch.inference_mode()
+    def _stage_mega_moe(self, group, dead=None):
+        runner = self.worker.model_runner
+        state = runner.eplb_state.model_states[hash_config_cached(runner.model_config)]
+        participants = group.tcp_store_group
+        masks = participants.all_gather_obj(None if dead is None else sorted(dead))
+        existing = [i for i, mask in enumerate(masks) if mask is not None]
+        joining = [i for i, mask in enumerate(masks) if mask is None]
+        if not existing or not joining or any(masks[i] != joining for i in existing):
+            raise ValueError("Inconsistent MegaMoE replacement ranks")
+        with gpu_sync_allowed():
+            local = state.physical_to_logical_map.cpu()
+        current = participants.broadcast(local, existing[0])
+        original = participants.broadcast(local, joining[0])
+        expected = original if dead is None else current
+        if not all(participants.all_gather_obj(torch.equal(local, expected))):
+            raise ValueError("Inconsistent expert placement across workers")
+
+        # Survivors keep the weights they served with during scale-down.
+        # Only the new slots take their original checkpoint expert IDs.
+        target = build_ft_scale_up_mapping(
+            current,
+            existing,
+            len(masks),
+            state.logical_replica_count.shape[1],
+            checkpoint=original,
+        )
+        self._staged_expert_mapping = StagedExpertMapping.stage(target, state)
+
+    @torch.inference_mode()
+    def _commit_mega_moe(self, existing: bool):
+        runner = self.worker.model_runner
+        state = runner.eplb_state.model_states[hash_config_cached(runner.model_config)]
+        torch.accelerator.synchronize()
+        old = get_ep_all2all_manager() if existing else None
+        target_group = get_standby_ep_group() if existing else get_ep_group()
+        assert isinstance(target_group, StatelessGroupCoordinator)
+        new = get_ep_all2all_manager(target_group)
+        new.restore_slots(target_group.tcp_store_group, old)
+        if existing:
+            retired = _replace_active_groups(**pop_standby_groups())
+        for layer in state.model.moe_layers:
+            layer.ft_manager = new
+        assert self._staged_expert_mapping is not None
+        self._staged_expert_mapping.commit(state)
+        self._staged_expert_mapping = None
+        torch.accelerator.synchronize()
+        get_dp_group().barrier()
+        if existing:
+            self._start_group_cleanup(retired)
+        runner.eep_eplb_suppressed = False
+
     def commit_scale_up(self, is_existing_worker: bool) -> None:
+        if self._staged_expert_mapping is not None and self._fixed_mega_moe():
+            self._commit_mega_moe(is_existing_worker)
+            return
         if is_existing_worker:
             if self._staged_expert_mapping is None:
                 self.broadcast_expert_mapping()
@@ -785,6 +854,9 @@ class ElasticEPScalingExecutor:
 
     def prepare_new_worker(self) -> None:
         dp_group = get_dp_group()
+        if self._fixed_mega_moe():
+            self._stage_mega_moe(dp_group)
+            return
         assert isinstance(dp_group, StatelessGroupCoordinator)
         store = dp_group.tcp_store_group.store
         existing = msgspec.msgpack.decode(

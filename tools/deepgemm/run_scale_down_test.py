@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import json
 import os
+import select
 import signal
 import time
 import urllib.error
@@ -79,6 +80,7 @@ def main():
                 "temperature": 0,
                 "max_tokens": 12,
                 "logprobs": 1,
+                "return_token_ids": True,
             },
         )
         return result["choices"][0]
@@ -99,6 +101,7 @@ def main():
     record("baseline", completions=before)
 
     pid = args.victim_worker_pid
+    victim_fd = os.pidfd_open(pid)
     cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
     if b"VLLM::Worker_DP1_EP1" not in cmdline:
         raise RuntimeError(f"PID {pid} is not the test deployment's rank-1 worker")
@@ -137,7 +140,14 @@ def main():
         record("victim_at_kernel_entry_gate", pid=pid)
 
     start = time.monotonic()
-    os.kill(pid, signal.SIGKILL)
+    try:
+        signal.pidfd_send_signal(victim_fd, signal.SIGKILL)
+        waiter = select.poll()
+        waiter.register(victim_fd, select.POLLIN)
+        if not waiter.poll(30000):
+            raise TimeoutError("Worker did not exit after SIGKILL")
+    finally:
+        os.close(victim_fd)
     record("killed", pid=pid, rank=1)
     if args.automatic:
         if not fault_requests:
@@ -212,7 +222,12 @@ def main():
         record("fault_probe_request", **future.result(timeout=180))
     fault_pool.shutdown()
     for port in survivors:
-        assert before[port]["text"] == after[port]["text"], (before[port], after[port])
+        for field in ("text", "token_ids"):
+            assert before[port][field] == after[port][field]
+        assert (
+            before[port]["logprobs"]["token_logprobs"]
+            == after[port]["logprobs"]["token_logprobs"]
+        )
     record("PASS", survivors=survivors)
 
 

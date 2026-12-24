@@ -12,6 +12,7 @@ carry one FP32 scale per 128x128 block.
 
 import math
 from collections.abc import Callable, Iterable
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from inspect import signature
 from typing import Any, ClassVar, Literal
@@ -352,6 +353,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
     """
 
+    ft_manager = None
     _symm_buffers: ClassVar[dict[tuple, Any]] = {}
     _synchronized_ep_groups: ClassVar[set[tuple[int, int]]] = set()
 
@@ -426,8 +428,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
         self._kernel_kwargs = activation.kernel_kwargs()
         self._block_m_from_mean_tokens = self._kernel_takes_block_m_hint()
         self.eplb_state = EplbLayerState()
-        self.ft_manager = None
-        self._recovered_expert_ids: dict[int, list[int]] | None = None
+        self._reload_slots: dict[int, list[int]] | None = None
+        self._missing_shards: set[tuple[int, str, str]] = set()
         if vllm_config.parallel_config.enable_fault_tolerance:
             from vllm.model_executor.layers.fused_moe.all2all_utils import (
                 get_ep_all2all_manager,
@@ -699,10 +701,42 @@ class DeepGemmMegaMoEExperts(nn.Module):
     def l2_weights(self) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         return self._kernel_weights("w2")
 
+    @contextmanager
+    def reload_expert_slots(self, slots: dict[int, list[int]]):
+        """Limit disk reload to reassigned slots and require complete writes."""
+        shards = ("w1", "w2", "w3") if self.activation.is_gated else ("w1", "w2")
+        # Block-FP8 loaders validate paired scales during finalization.
+        kinds = (
+            ("weight",)
+            if hasattr(self, "w2_weight_scale_inv")
+            else ("weight", "weight_scale")
+        )
+        pointers = {n: p.data_ptr() for n, p in self.named_parameters()}
+        self._reload_slots = slots
+        try:
+            for local in slots.values():
+                for slot in local:
+                    self._missing_shards.update(
+                        (slot, shard, kind) for shard in shards for kind in kinds
+                    )
+                    if self.post_expert_norm_eps is not None:
+                        self._missing_shards.add((slot, "norm", "scale"))
+            yield
+            if self._missing_shards:
+                raise RuntimeError(
+                    f"{self.prefix}: missing MegaMoE shards "
+                    f"{sorted(self._missing_shards)[:8]}"
+                )
+            if pointers != {n: p.data_ptr() for n, p in self.named_parameters()}:
+                raise RuntimeError(f"{self.prefix}: MegaMoE weight storage moved")
+        finally:
+            self._reload_slots = None
+            self._missing_shards.clear()
+
     def _map_global_expert_id(self, expert_id: int) -> list[int]:
         """Local slots that logical expert `expert_id` occupies on this rank."""
-        if self._recovered_expert_ids is not None:
-            return self._recovered_expert_ids.get(expert_id, [])
+        if self._reload_slots is not None:
+            return self._reload_slots.get(expert_id, [])
         physical_ids: list[int] = []
         for p in range(self.experts_start_idx, self.experts_end_idx):
             if p % self.num_logical_experts == expert_id:
@@ -753,6 +787,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 self._load_weight(
                     dst[local_expert_id], loaded_weight, shard_id, is_scale
                 )
+                if self._reload_slots is not None:
+                    kind = "weight_scale" if is_scale else "weight"
+                    if param is getattr(self, param_prefix + kind):
+                        self._missing_shards.discard((local_expert_id, shard_id, kind))
         return True if return_success else None
 
     def post_expert_norm_scale_loader(
@@ -769,6 +807,11 @@ class DeepGemmMegaMoEExperts(nn.Module):
         for expert_id in range(self.num_logical_experts):
             for local_expert_id in self._map_global_expert_id(expert_id):
                 param.data[local_expert_id].copy_(loaded_weight[expert_id])
+                if (
+                    self._reload_slots is not None
+                    and param is self.post_expert_norm_scale
+                ):
+                    self._missing_shards.discard((local_expert_id, "norm", "scale"))
 
     def _post_expert_norm_kwargs(self) -> dict[str, Any]:
         """Kernel arguments of the post-expert norm; empty when it is off."""
@@ -1045,11 +1088,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
 
         deep_gemm = _import_deep_gemm()
         group = self._mega_moe_group()
-        num_experts = (
-            self.num_experts
-            if self.ft_manager is None
-            else group.size() * self.num_local_experts
-        )
+        num_experts = self.num_experts
         key = (
             id(group),
             torch.accelerator.current_device_index(),
@@ -1069,6 +1108,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         )
         symm_buffer = cache.get(key)
         if symm_buffer is None:
+            if self.ft_manager is not None and (
+                self.ft_manager.dead_ranks or self.ft_manager.epoch > 1
+            ):
+                raise RuntimeError("Unexpected MegaMoE workspace after recovery")
             args = (
                 group,
                 num_experts,
@@ -1093,6 +1136,8 @@ class DeepGemmMegaMoEExperts(nn.Module):
                 )
                 if self.post_expert_norm_eps is not None:
                     kwargs["with_post_expert_norm"] = True
+                if self.ft_manager is not None and self.ft_manager.elastic:
+                    kwargs["isolated"] = True
                 symm_buffer = deep_gemm.get_symm_buffer_for_mega_moe(
                     *args,
                     num_shared_experts=self.num_shared_experts,
@@ -1127,9 +1172,7 @@ class DeepGemmMegaMoEExperts(nn.Module):
         group = self._mega_moe_group()
         args = (
             group.size(),
-            self.num_experts
-            if self.ft_manager is None
-            else group.size() * self.num_local_experts,
+            self.num_experts,
             self.get_symm_buffer().num_max_tokens_per_rank,
             num_tokens,
             self.top_k,
@@ -1195,8 +1238,10 @@ class DeepGemmMegaMoEExperts(nn.Module):
         return extract_layer_index(self.prefix)
 
     def _synchronize_first_launch(self) -> None:
-        if self.ft_manager is not None and self.ft_manager.group is not None:
-            # Fresh symmetric buffers rendezvous over the surviving group.
+        if self.ft_manager is not None and (
+            self.ft_manager.elastic or self.ft_manager.group is not None
+        ):
+            # FT buffers perform their own rendezvous or isolated warmup.
             return
         ep_group = get_ep_group()
         key = (id(ep_group.cpu_group), torch.accelerator.current_device_index())
@@ -1366,9 +1411,6 @@ class DeepGemmMegaMoEExperts(nn.Module):
             kwargs["x_bf16"] = hidden_states.contiguous()
         kwargs.update(self._post_expert_norm_kwargs())
         if self.ft_manager is not None:
-            self.ft_manager.remap_experts(
-                symm_buffer.topk_idx[:num_tokens], self.num_local_experts
-            )
             # A safely aborted launch leaves output untouched. Keep downstream
             # activations well-defined until the existing FT output check runs.
             y = torch.zeros_like(hidden_states, dtype=torch.bfloat16)

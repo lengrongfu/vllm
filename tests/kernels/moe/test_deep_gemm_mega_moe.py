@@ -11,6 +11,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from vllm.config import ParallelConfig
 from vllm.config.load import LoadConfig
 from vllm.model_executor.layers.fused_moe.deep_gemm_mega_moe import (
     MEGA_MOE_BF16,
@@ -87,6 +88,7 @@ def skip_mega_moe_support_check(monkeypatch):
 
 def _make_experts(**kwargs) -> DeepGemmMegaMoEExperts:
     vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=4),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
@@ -1745,6 +1747,7 @@ def test_deep_gemm_mega_moe_matches_reference(dist_init, fmt_name, shared, act_n
     torch.manual_seed(0)
     device = torch.device("cuda")
     vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=NUM_TOKENS),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
@@ -1883,6 +1886,7 @@ def test_deep_gemm_mega_moe_relu2_post_expert_norm_matches_reference(
     torch.manual_seed(0)
     device = torch.device("cuda")
     vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=NUM_TOKENS),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
@@ -2008,6 +2012,7 @@ def test_deep_gemm_mega_moe_fp8_block_sm90_matches_reference(
     torch.manual_seed(0)
     device = torch.device("cuda")
     vllm_config = SimpleNamespace(
+        parallel_config=ParallelConfig(),
         scheduler_config=SimpleNamespace(max_num_batched_tokens=NUM_TOKENS),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
@@ -2095,3 +2100,28 @@ def test_deep_gemm_mega_moe_fp8_block_sm90_matches_reference(
     assert output.dtype == torch.bfloat16
     assert _calc_diff(output, expected) < 1e-3
     assert F.cosine_similarity(output.float(), expected, dim=-1).min() > 0.99
+
+
+@pytest.mark.parametrize("missing", ["w1", "w2", "w3", "scale", None])
+def test_mega_moe_recovery_requires_every_shard_and_scale(missing):
+    experts = _make_mega_moe_experts(3, 3)
+    _, shards = _mega_moe_checkpoint(experts, 3, seed=8)
+
+    def reload():
+        with experts.reload_expert_slots({2: [0, 1]}):
+            for name, data, shard, logical in shards:
+                if logical != 2 or shard == missing:
+                    continue
+                if missing == "scale" and name == "w2_weight_scale":
+                    continue
+                param = getattr(experts, name)
+                param.weight_loader(param, data, name, shard, logical)
+
+    if missing:
+        with pytest.raises(RuntimeError, match="missing MegaMoE shards"):
+            reload()
+    else:
+        reload()
+        for param in experts.parameters():
+            torch.testing.assert_close(param[0], param[1])
+            assert param[0].count_nonzero() and not param[2].count_nonzero()

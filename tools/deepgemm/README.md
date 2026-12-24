@@ -1,29 +1,34 @@
-# DeepGEMM MegaMoE fault-tolerant scale-down
+# DeepGEMM MegaMoE fixed-slot fault recovery
 
-This integration supports the existing vLLM fault-tolerance API with the
-`deep_gemm_mega_moe` backend on an NVLink-connected SM90 or SM100-family node.
-SM100-family FT supports MXFP4 routed experts. It needs a DeepGEMM build
-containing the
-[recoverable entry barrier](https://github.com/lengrongfu/DeepGEMM/commit/495b5729814695526703ed3b2b97482f8614205f).
-This integration targets the DeepGEMM 2.8.1 layout used by the H200 and GB300
-test images (base commit `44cba7d28066182852005c59052f035ebc18e211`). To reproduce the
-test with that installed package, copy the package to an isolated directory
-and apply the DeepGEMM commit to the copy:
+Use the matching DeepGEMM extension, JIT headers and Python package with
+`SymmBuffer.FT_FIXED_SLOTS_VERSION == 1`. Rebuild the extension and restart
+workers before first capture. Fixed-slot recovery requires one Linux PID
+namespace, pidfd support, NVML, and a dedicated GPU per worker in a single
+NVLink domain. SM100-family MXFP4 supports recoverable peer waits at entry,
+dispatch and combine/cleanup. On SM90 only entry timeout is recoverable.
+A failure during SM90 computation may require restarting the entire group.
 
-```bash
-git -C "$DEEPGEMM_REPO" show --format= 495b5729814695526703ed3b2b97482f8614205f |
-    patch -p2 -d "$DEEPGEMM_PACKAGE"
-# For SM100-family GPUs, also apply:
-git -C "$DEEPGEMM_REPO" show --format= b3ea276e8903f19c4cb0256f60b6d908cdc1f2c4 |
-    patch -p2 -d "$DEEPGEMM_PACKAGE"
-```
+## Fail-stop contract
 
-`DEEPGEMM_PACKAGE` is the directory containing `mega/` and `include/`. Add
-its parent to `PYTHONPATH` when launching vLLM. The CUDA kernel is JIT compiled.
-This integration was validated with the patched 2.8.1 package; the repository's
-newer vendored DeepGEMM revision requires a compatible port of the entry barrier.
+A timeout identifies a suspect. Stop admission, terminate the failed worker
+and prevent its launcher from restarting it until the replacement round.
+Before issuing scale-down, wait for the worker to exit and NVML to report
+no compute process on that GPU. A stopped or unresponsive process may still
+have queued GPU work. Each survivor verifies the registered PID and GPU,
+checks the recovery manifest, and drains old work before a Gloo barrier.
+If a check fails, keep the deployment out of service. Restart the group
+after an uncertain or partially applied reconfiguration.
 
-Launch with DP+EP, TP=PP=PCP=1, eager execution, static EPLB and a checkpoint
+The device mask controls future accesses. It cannot revoke a peer mapping.
+Do not use this protocol with persistent MPS servers, shared GPUs, broken
+fabric mappings, GPU loss, or an unhealthy CUDA context. The usual async
+output check rejects local faults. There is no atomic cross-rank delivery
+of an in-flight request. Clients must discard partial failed responses.
+Use a fresh request ID for every recovery round.
+
+## Configuration
+
+Launch with DP+EP, TP=PP=PCP=1, static EPLB and a checkpoint
 available to each surviving worker. Do not hide peer GPUs using per-rank
 `CUDA_VISIBLE_DEVICES`; use `--device-ids` to select the local GPU while
 keeping the full device topology visible. Example settings for GLM-5.3-Flash
@@ -38,12 +43,70 @@ keeping the full device topology visible. Example settings for GLM-5.3-Flash
 --all2all-timeout-seconds 10
 ```
 
-On SM100-family GPUs, omitting `--enforce-eager` is also supported when
-the resolved compilation mode and CUDA graph mode are both NONE and
-encoder graph capture is disabled. For the tested Kimi model, use
-`--compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'`. The GB300
-scale-down test in this configuration recovered identical token logprobs
-for eleven concurrent completion batches.
+On SM100-family GPUs, CUDA Graph recovery supports the standard decoder
+with torch.compile disabled. For the tested Kimi model, omit
+`--enforce-eager` and use
+`--compilation-config '{"mode":0,"cudagraph_mode":"FULL_AND_PIECEWISE"}'`.
+Encoder graph capture, speculative decoding, microbatching, and cuMem
+graph pools are outside the graph recovery path.
+
+## Fixed-slot recovery
+
+With the new DeepGEMM API the launch capacity stays constant. A failed
+worker remains an inactive physical slot. Workers agree on the surviving
+set, drain the old work, reset counters, install a new device-side peer table
+and reload any missing experts. The CPU DP group is recreated. Surviving
+workers keep their CUDA graphs and the GPU addresses of weights, routing
+maps, local communication buffers and peer tables.
+
+For replacement on GB300, use external load balancing and a shared read-only
+checkpoint. Set the maximum DP size to the original number of slots. The
+tested four-slot deployment adds these options to the common settings above.
+
+```text
+--enable-elastic-ep --elastic-ep-max-dp-size 4
+--eplb-config '{"num_redundant_experts":304,"rebalance":false,"use_async":false}'
+```
+
+The example redundancy here is for 896 logical experts, 300 slots per GPU.
+The surviving 900 slots cover one lost GPU. Replacement uses CUDA fabric
+handles, the cuda-python driver bindings, and PyTorch symmetric allocations
+exportable as fabric handles on a common fabric. Peer mappings must support
+remote loads, stores and atomics. This path does not implement cross-node
+transport or a POSIX file-descriptor fallback.
+
+Send the same recovery request ID and parameters to each surviving server
+at `POST /v1/fault_tolerance/apply`. Wait for `healthy` after scale-down,
+then send a fresh ID for scale-up. Example request bodies for slot 1 follow.
+
+```json
+{"instruction":"scale_down","params":{"removed_dp_ranks":[1]},"request_id":"down-1"}
+```
+
+```json
+{"instruction":"scale_up","params":{"new_data_parallel_size":4},"request_id":"up-1"}
+```
+
+Once the survivors acknowledge the scale-up round, launch the replacement
+with the original rank, device and server arguments and
+`VLLM_ELASTIC_EP_SCALE_UP_LAUNCH=1`. The old server for that slot must
+have exited. A failed store leader additionally requires `dp_master_ip`
+and `dp_store_port` for scale-down. Monitor `/v1/fault_tolerance/status`
+for the matching `last_ft_request_id`, `ft_state=completed` and healthy
+status. Run a completion on every rank before declaring a test successful.
+
+The replacement loads the checkpoint and warms and captures in isolation.
+Survivors retain their reassigned experts. At commit all participants install
+peer mappings and the staged expert placement before resuming. Incoming
+requests can receive HTTP 503 during the switch. The API supports restoring
+the original size only. Test surviving worker PIDs, graph identities, capture
+counts and actual replay on either side of the switch. For comparisons use
+the same Graph type, padded token count and local batch shape for
+bitwise completion comparisons. Mixed prefill and decode can change
+these choices and produce different token logprobs on healthy ranks.
+The tested Kimi sparse MLA backends do not support batch invariance on
+GB300 with FP8 KV cache. You can also explicitly disable graph capture
+with `--compilation-config '{"mode":0,"cudagraph_mode":"NONE"}'`.
 
 Use `--data-parallel-rank`, `--device-ids` and a distinct HTTP port on each
 external-LB server. The backend automatically selects `passthrough` all2all.
@@ -58,33 +121,6 @@ before launching the servers, and pass that directory as `--entry-gate`.
 The gate holds only the victim immediately after DP synchronization so the
 surviving ranks encounter the missing peer at the MegaMoE kernel entry.
 
-The workspace timeout is recoverable when a peer stops before entering a
-launch. A failed workspace is discarded for subsequent inference. EPLB
-retains its original physical slots; the active MegaMoE group uses dense
-rank IDs and a device-side routing remap. Expert weights are reloaded from
-the checkpoint directly into their kernel layout. Recovery reloads only the
-newly assigned per-expert checkpoint weights, balances successful donor
-assignments across survivors, and uses the recovery timeout for the final
-vote even if the normal Gloo timeout is shorter. Spare surviving slots must
-cover every logical expert.
-
-On the four-H200 GLM-5.3-Flash test, direct SIGKILL of rank 1 without a pause
-or test gate caused all three survivors to report `[0, 1, 0, 0]` and become
-unhealthy within 12.085 seconds. The scale-down completed in a further
-14.088 seconds. The first recovered concurrent completion batch finished
-27.836 seconds after the fault, with identical generated tokens and token
-logprobs to the baseline. The three expert-reload unit tests also passed.
-
-On four GB300 (SM103) GPUs, both SiTU and SwiGLU FP8/FP4 kernels returned
-recoverably on a missing entry peer, with bit-exact outputs after EP4-to-EP3
-recovery. A four-layer Kimi-K3.1 checkpoint retaining all 896 logical experts
-was also served with 304 redundant experts and a 15-second entry timeout.
-Direct SIGKILL of rank 1 caused all survivors to become unhealthy within
-16.040 seconds. After scale-down the three surviving services generated
-identical tokens and token logprobs over eleven concurrent completion batches.
-
-Current limitations include failures inside dispatch, GEMM or combine,
-late-entry races, physical GPU/NVLink failures, multi-node groups, SM100 expert
-formats other than MXFP4, CUDA graph replay, dynamic EPLB and elastic scale-up. Old workspaces remain
-referenced for the lifetime of the worker to avoid tearing down failed IPC
-mappings in the recovery path.
+The device timeout uses nominal 2 GHz clock cycles and applies per wait.
+Keep enough margin for the slowest rank during JIT compilation and warmup.
+Fault injection must target only disposable workers in an isolated deployment.

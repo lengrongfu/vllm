@@ -12,6 +12,7 @@ recovery.
 from __future__ import annotations
 
 from collections.abc import Generator
+from contextlib import ExitStack
 from heapq import heapify, heappop, heappush
 from inspect import signature
 from typing import TYPE_CHECKING
@@ -290,7 +291,7 @@ def _reload_mega_moe_experts(model, vllm_config, reload_set, placement):
     start = time.monotonic()
     indices = sorted({i for i, _ in reload_set})
     mapper = getattr(model, "hf_to_vllm_mapper", None)
-    layers = []
+    layers = {}
     targets: dict[str, set[int]] = {}
     moe_model = model if hasattr(model, "moe_layers") else model.get_language_model()
     for i in indices:
@@ -298,18 +299,16 @@ def _reload_mega_moe_experts(model, vllm_config, reload_set, placement):
         slots = placement[i, layer.experts_start_idx : layer.experts_end_idx].tolist()
         local_ids: dict[int, list[int]] = {}
         for slot, logical in enumerate(slots):
-            local_ids.setdefault(logical, []).append(slot)
-        layer._recovered_expert_ids = local_ids
-        missing = {logical for logical in local_ids if (i, logical) in reload_set}
-        if missing:
-            layers.append(layer)
-            targets[layer.prefix + "."] = missing
+            if (i, logical) in reload_set:
+                local_ids.setdefault(logical, []).append(slot)
+        if local_ids:
+            layers[layer] = local_ids
+            targets[layer.prefix + "."] = set(local_ids)
 
     if not targets:
         logger.info("[FT] MegaMoE expert reload: no local reassigned experts")
         return
 
-    matched = {prefix: set() for prefix in targets}
     loader = get_model_loader(vllm_config.load_config)
     if isinstance(loader, DefaultModelLoader):
         loader.local_expert_ids = set().union(*targets.values())
@@ -322,30 +321,21 @@ def _reload_mega_moe_experts(model, vllm_config, reload_set, placement):
             for prefix, experts in targets.items():
                 if mapped.startswith(prefix):
                     expert_id = parse_expert_id(mapped)
-                    if expert_id is None:
-                        # Fused checkpoint tensors contain every expert.
-                        matched[prefix].update(experts)
-                        yield name, tensor
-                    elif expert_id in experts:
-                        matched[prefix].add(expert_id)
+                    if expert_id is None or expert_id in experts:
                         yield name, tensor
                     break
 
-    model.load_weights(weights())
-    torch.accelerator.synchronize()
-    load_seconds = time.monotonic() - start
-    if matched != targets:
-        missing = {
-            prefix: ids - matched[prefix]
-            for prefix, ids in targets.items()
-            if ids != matched[prefix]
-        }
-        raise RuntimeError(f"[FT] Missing MegaMoE checkpoint experts: {missing}")
-    for layer in layers:
-        finalize = getattr(layer, "finalize_block_fp8_weights", None)
-        if finalize is not None and layer.weight_block_size is not None:
-            finalize()
-        layer.process_weights_after_loading()
+    with ExitStack() as stack:
+        for layer, slots in layers.items():
+            stack.enter_context(layer.reload_expert_slots(slots))
+        model.load_weights(weights())
+        torch.accelerator.synchronize()
+        load_seconds = time.monotonic() - start
+        for layer in layers:
+            finalize = getattr(layer, "finalize_block_fp8_weights", None)
+            if finalize is not None and layer.weight_block_size is not None:
+                finalize()
+            layer.process_weights_after_loading()
     torch.accelerator.synchronize()
     logger.info(
         "[FT] MegaMoE expert reload: %.3fs loading, %.3fs finalizing, "

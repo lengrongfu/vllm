@@ -105,8 +105,18 @@ class CudaCommunicator(DeviceCommunicatorBase):
             uses_nccl_symm_mem_backend,
         )
 
+        config = get_current_vllm_config_or_none()
+        # FT coordinates DP on CPU and MegaMoE uses its own fabric mappings.
+        # A standby NCCL warmup can block a live MegaMoE grid on the same GPU.
+        native_ft = (
+            tcp_store_group is not None
+            and unique_name.split(":")[0] in ("dp", "ep")
+            and config is not None
+            and config.parallel_config.enable_fault_tolerance
+            and config.kernel_config.moe_backend == "deep_gemm_mega_moe"
+        )
         self.pynccl_comm: PyNcclCommunicator | None = None
-        if self.world_size > 1:
+        if self.world_size > 1 and not native_ft:
             self.pynccl_comm = PyNcclCommunicator(
                 group=self.cpu_group if tcp_store_group is None else tcp_store_group,
                 device=self.device,
@@ -124,7 +134,6 @@ class CudaCommunicator(DeviceCommunicatorBase):
         self.use_aiter_tp_all_gather: bool = False
 
         # cuMem graph buffers cannot be IPC-registered; capture copies them instead.
-        config = get_current_vllm_config_or_none()
         register = config is None or not config.use_cumem_cudagraph_pool
 
         # PyTorch's NCCL symmetric-memory backend rendezvouses through the

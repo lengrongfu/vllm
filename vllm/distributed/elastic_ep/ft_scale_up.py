@@ -14,6 +14,8 @@ def build_ft_scale_up_mapping(
     existing: list[int],
     world_size: int,
     num_logical_experts: int,
+    *,
+    checkpoint: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fill only the physical slots masked by FT scale-down, on the CPU."""
     joining = sorted(set(range(world_size)).difference(existing))
@@ -24,12 +26,22 @@ def build_ft_scale_up_mapping(
     if not (slots[:, joining] == -1).all():
         raise ValueError("Replacement ranks must have only inactive slots")
 
+    if checkpoint is not None:
+        if checkpoint.shape != result.shape:
+            raise ValueError("Replacement checkpoint has incompatible slot capacity")
+        restored = checkpoint.view_as(slots)[:, joining]
+        if (restored < 0).any() or (restored >= num_logical_experts).any():
+            raise ValueError("Invalid logical expert on a replacement rank")
+        slots[:, joining] = restored
+
     # Break replica-count ties by alternating source ranks.
     sources = slots[:, existing].transpose(1, 2).flatten(1)
     for layer, experts in enumerate(sources.tolist()):
         counts = Counter(experts)
         if counts.keys() != set(range(num_logical_experts)):
             raise ValueError(f"Invalid surviving expert coverage in layer {layer}")
+        if checkpoint is not None:
+            continue
         heap = [(counts[e], i, e) for i, e in enumerate(counts)]
         heapify(heap)
         replicas = []

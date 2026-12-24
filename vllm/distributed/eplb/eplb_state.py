@@ -550,7 +550,18 @@ class EplbState:
                 "not load its experts in a given placement"
             )
         if self.parallel_config.enable_elastic_ep and (
-            initial_map is not None or not eplb_config.rebalance
+            initial_map is not None
+            or (
+                not eplb_config.rebalance
+                and not (
+                    self.parallel_config.enable_fault_tolerance
+                    and self.parallel_config.all2all_backend == "passthrough"
+                    and all(
+                        getattr(layer, "ft_manager", None) is not None
+                        for layer in model.moe_layers
+                    )
+                )
+            )
         ):
             raise NotImplementedError(
                 "Elastic EP does not support an EPLB initial_placement or "
