@@ -195,6 +195,8 @@ For further details on derenderer APIs, please refer to [this page](derenderer.m
 
 ## Elastic Expert Parallelism (EEP)
 
+With external load balancing, API servers wait for TCPStore notifications at the drain and completion barriers. Scheduling can still pause during commit, and background expert migration can continue after commit.
+
 - `/scale_elastic_ep` - Trigger scaling operations
 - `/is_scaling_elastic_ep` - Check if scaling is in progress
 

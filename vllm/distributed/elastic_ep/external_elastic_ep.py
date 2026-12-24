@@ -6,6 +6,7 @@ import contextlib
 import enum
 import uuid
 from dataclasses import dataclass
+from datetime import timedelta
 from threading import Event, Thread
 from typing import TYPE_CHECKING, Any
 
@@ -514,82 +515,52 @@ class ExternalElasticEPScaleCoordinator:
                 )
             backoff_step = await self._sleep_with_backoff(backoff_step)
 
-    async def _wait_for_local_reconfig_finished(
-        self,
-        control_store: Any,
-        reconfig_store: Any,
-        epoch: str,
-        bootstrap: ReconfigureDistributedRequest,
-        dp_rank: int,
-        scale_up: bool,
-        timeout_s: float = 600,
-    ) -> None:
-        """Wait until this rank's EngineCore finishes the scale transition."""
-        if not scale_up and dp_rank >= bootstrap.new_data_parallel_size:
-            wait_key = self.key(epoch, "shutdown_complete", dp_rank)
-            timeout_msg = (
-                "Timed out waiting for local external Elastic EP scale-down "
-                "shutdown to finish."
-            )
-        else:
-            wait_key = self.key(epoch, "old_rank_finished", dp_rank)
-            timeout_msg = (
-                "Timed out waiting for local external Elastic EP "
-                "reconfiguration to finish."
-            )
-
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        backoff_step = 0
-        while True:
-            error = self._get_error(control_store, epoch)
-            if error is not None:
-                raise RuntimeError(
-                    error or "External Elastic EP scaling failed on another rank."
-                )
-
-            if reconfig_store.check([wait_key]):
-                return
-
-            now = loop.time()
-            if now - start > timeout_s:
-                raise TimeoutError(timeout_msg)
-            backoff_step = await self._sleep_with_backoff(backoff_step)
-
-    async def _wait_for_all_old_ranks(
+    async def _wait_for_commit_keys(
         self,
         prepared: _PreparedExternalElasticEPScale,
+        keys: list[str],
         timeout_s: float = 600,
     ) -> None:
-        bootstrap = prepared.bootstrap
-        keys = [
-            self.key(
-                prepared.epoch,
-                (
-                    "shutdown_complete"
-                    if not prepared.scale_up
-                    and rank >= bootstrap.new_data_parallel_size
-                    else "old_rank_finished"
-                ),
-                rank,
-            )
-            for rank in range(prepared.cur_data_parallel_size)
-        ]
-        loop = asyncio.get_running_loop()
-        start = loop.time()
-        backoff_step = 0
-        while True:
+        from torch.distributed import DistStoreError
+
+        def wait() -> None:
             error = self._get_error(prepared.control_store, prepared.epoch)
             if error is not None:
                 raise RuntimeError(error)
-            if prepared.reconfig_store.check(keys):
-                return
-            if loop.time() - start > timeout_s:
+            # EngineCore notifications and aborts must still be able to write
+            # through the shared client while this connection is waiting.
+            store = prepared.reconfig_store.clone()
+            try:
+                store.wait(keys, timedelta(seconds=timeout_s))
+            except DistStoreError as exc:
                 raise TimeoutError(
-                    "Timed out waiting for all old ranks to finish external "
-                    "Elastic EP scaling."
-                )
-            backoff_step = await self._sleep_with_backoff(backoff_step)
+                    f"Timed out waiting for external Elastic EP keys {keys}."
+                ) from exc
+            error = self._get_error(store, prepared.epoch) or self._get_error(
+                prepared.control_store, prepared.epoch
+            )
+            if error is not None:
+                raise RuntimeError(error)
+
+        await asyncio.to_thread(wait)
+
+    async def _wait_for_reconfig_finished(
+        self, prepared: _PreparedExternalElasticEPScale, timeout_s: float = 600
+    ) -> None:
+        ranks = (
+            range(prepared.cur_data_parallel_size)
+            if prepared.dp_rank == 0
+            else [prepared.dp_rank]
+        )
+        keys = []
+        for rank in ranks:
+            retiring = (
+                not prepared.scale_up
+                and rank >= prepared.bootstrap.new_data_parallel_size
+            )
+            phase = "shutdown_complete" if retiring else "old_rank_finished"
+            keys.append(self.key(prepared.epoch, phase, rank))
+        await self._wait_for_commit_keys(prepared, keys, timeout_s)
 
     @staticmethod
     def _stop_handshake_server(
@@ -604,19 +575,47 @@ class ExternalElasticEPScaleCoordinator:
         else:
             server.stop()
 
+    def _fail_epoch(
+        self,
+        control_store: Any,
+        reconfig_store: Any | None,
+        epoch: str,
+        old_size: int,
+        error: BaseException,
+    ) -> None:
+        error_key = self.key(epoch, "error")
+        error_payload = (str(error) or type(error).__name__).encode()
+        for store in (control_store, reconfig_store):
+            if store is None:
+                continue
+            with contextlib.suppress(Exception):
+                store.set(error_key, error_payload)
+                self._set_phase(store, epoch, ExternalElasticEPScalePhase.FAILED)
+                if store is reconfig_store:
+                    # Release blocked peers only after the error is visible.
+                    keys = [
+                        self.key(epoch, phase, rank)
+                        for phase in (
+                            "commit_ready",
+                            "old_rank_finished",
+                            "shutdown_complete",
+                        )
+                        for rank in range(old_size)
+                    ]
+                    store.multi_set(keys, [b"failed"] * len(keys))
+
     def _publish_error(
         self,
         prepared: _PreparedExternalElasticEPScale,
         error: BaseException,
     ) -> None:
-        error_key = self.key(prepared.epoch, "error")
-        error_payload = (str(error) or type(error).__name__).encode()
-        for store in (prepared.control_store, prepared.reconfig_store):
-            with contextlib.suppress(Exception):
-                store.set(error_key, error_payload)
-                self._set_phase(
-                    store, prepared.epoch, ExternalElasticEPScalePhase.FAILED
-                )
+        self._fail_epoch(
+            prepared.control_store,
+            prepared.reconfig_store,
+            prepared.epoch,
+            prepared.cur_data_parallel_size,
+            error,
+        )
 
     def abort(self, error: str) -> None:
         prepared = self.prepared_scale
@@ -639,20 +638,7 @@ class ExternalElasticEPScaleCoordinator:
             for rank in range(prepared.cur_data_parallel_size)
         ]
 
-        def is_ready() -> bool:
-            error = self._get_error(prepared.control_store, prepared.epoch)
-            if error is not None:
-                raise RuntimeError(error)
-            return store.check(keys)
-
-        start = asyncio.get_running_loop().time()
-        backoff_step = 0
-        while True:
-            if await asyncio.to_thread(is_ready):
-                return
-            if asyncio.get_running_loop().time() - start > timeout_s:
-                raise TimeoutError("Timed out waiting for external Elastic EP drains.")
-            backoff_step = await self._sleep_with_backoff(backoff_step)
+        await self._wait_for_commit_keys(prepared, keys, timeout_s)
 
     async def prepare(
         self, cur_data_parallel_size: int, new_data_parallel_size: int
@@ -761,26 +747,15 @@ class ExternalElasticEPScaleCoordinator:
         except BaseException as e:
             if epoch is not None:
                 self.active_epoch = epoch
-                error_key = self.key(epoch, "error")
-                error_payload = (str(e) or type(e).__name__).encode()
-                with contextlib.suppress(Exception):
-                    control_store.set(error_key, error_payload)
-                    self._set_phase(
-                        control_store, epoch, ExternalElasticEPScalePhase.FAILED
-                    )
-                failed_reconfig_store = (
+                self._fail_epoch(
+                    control_store,
                     reconfig_store
                     if reconfig_store is not None
-                    else self.reconfig_store_ref
+                    else self.reconfig_store_ref,
+                    epoch,
+                    cur_data_parallel_size,
+                    e,
                 )
-                if failed_reconfig_store is not None:
-                    with contextlib.suppress(Exception):
-                        failed_reconfig_store.set(error_key, error_payload)
-                        self._set_phase(
-                            failed_reconfig_store,
-                            epoch,
-                            ExternalElasticEPScalePhase.FAILED,
-                        )
             self.active_reconfig_store = None
             self._stop_handshake_server(handshake_server, suppress_errors=True)
             raise
@@ -815,16 +790,8 @@ class ExternalElasticEPScaleCoordinator:
                     "reinitialize_distributed", reconfig_request
                 )
 
-            await self._wait_for_local_reconfig_finished(
-                prepared.control_store,
-                prepared.reconfig_store,
-                prepared.epoch,
-                bootstrap,
-                prepared.dp_rank,
-                prepared.scale_up,
-            )
+            await self._wait_for_reconfig_finished(prepared)
             if prepared.dp_rank == 0:
-                await self._wait_for_all_old_ranks(prepared)
                 completed_key = self.key(prepared.epoch, "completed")
                 prepared.control_store.set(completed_key, b"1")
                 prepared.reconfig_store.set(completed_key, b"1")
@@ -858,7 +825,7 @@ class ExternalElasticEPScaleCoordinator:
         self, notification_data: tuple[str, int]
     ) -> None:
         """Record scale notifications emitted by EngineCore processes.
-        The stored keys are later polled by the external scale coordinator."""
+        The stored keys wake the external scale coordinator."""
         parallel_config = self.client.vllm_config.parallel_config
         if not (
             parallel_config.enable_elastic_ep
